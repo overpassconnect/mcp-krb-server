@@ -153,9 +153,14 @@ class AuthzEditorApp:
 
     # --- reads -------------------------------------------------------------
     async def _get_policy(self, send):
+        # forwarding is which tools' code acts as the caller, declared by the
+        # code and never by this document. With the policy it gives each tool
+        # its delegation state: a name in forwarding with no forwards_to in the
+        # policy is deployed with no target yet, and every call to it is refused.
         body = {'policy': authz.policy_to_json(), 'etag': authz.policy_etag(),
                 'defaults': authz.policy_to_json(authz._DEFAULT_TOOL_GROUPS),
-                'tools': sorted(self.known_tools), 'anyToken': authz.ANY_TOKEN}
+                'tools': sorted(self.known_tools), 'anyToken': authz.ANY_TOKEN,
+                'forwarding': sorted(authz.FORWARDING_TOOLS)}
         return await self._json(send, 200, body, extra=[(b'etag', authz.policy_etag().encode())])
 
     async def _page(self, send, principal):
@@ -344,6 +349,8 @@ _HTML = r"""<!doctype html>
   #tools h2 { font-size: 11px; letter-spacing: .05em; text-transform: uppercase;
               color: #555; margin: 0 0 6px; font-weight: 600; }
   #tools h2 + ul { margin: 0 0 14px; }
+  #tools h2[hidden] + ul { display: none; }
+  #tools h2.warn { color: #9a6700; }
   #tools ul { list-style: none; margin: 0; padding: 0; }
   #tools li { display: flex; gap: 7px; align-items: flex-start; padding: 2px 0; }
   #tools li.hit { cursor: pointer; border-radius: 3px; }
@@ -352,6 +359,8 @@ _HTML = r"""<!doctype html>
   .on { background: #0550ae; }
   .off { box-shadow: inset 0 0 0 1px #9a9a9a; }
   .bad { background: #b00020; }
+  .wait { background: #9a6700; }
+  .stray { box-shadow: inset 0 0 0 2px #9a6700; }
   .tname { font-family: ui-monospace, monospace; word-break: break-all; }
   .tval { display: block; color: #666; font-size: 11px; font-family: ui-monospace, monospace; }
   .empty { color: #777; font-style: italic; }
@@ -407,6 +416,8 @@ _HTML = r"""<!doctype html>
     #tools li.hit:hover { background: #161b22; }
     .on { background: #79c0ff; } .off { box-shadow: inset 0 0 0 1px #6e7681; }
     .bad { background: #ff7b72; }
+    .wait { background: #d29922; } .stray { box-shadow: inset 0 0 0 2px #d29922; }
+    #tools h2.warn { color: #d29922; }
     .tval, .empty { color: #8b949e; }
     button:disabled { opacity: .5; }
   }
@@ -424,7 +435,10 @@ _HTML = r"""<!doctype html>
   <b>forwards_to</b> is optional and is where that tool may send the caller's
   identity downstream; omit it and the tool may not forward at all, which is the
   default. Only registered tools are accepted; omitted tools keep their reviewed
-  code default.
+  code default.<br>
+  A tool whose code acts as the caller and has no <b>forwards_to</b> is listed
+  first, as deployed with no target yet: every call to it is refused, with a
+  message that names this page.
 </div>
 <div class="wrap">
   <div>
@@ -436,6 +450,10 @@ _HTML = r"""<!doctype html>
     <div id="valid" aria-live="polite"></div>
   </div>
   <aside id="tools" aria-label="registered tools">
+    <h2 id="t-wait-h" class="warn" hidden>Deployed, no target yet - calls are refused</h2>
+    <ul id="t-wait"></ul>
+    <h2 id="t-stray-h" hidden>Target set, forwarding not declared</h2>
+    <ul id="t-stray"></ul>
     <h2>Named in the policy</h2>
     <ul id="t-on"></ul>
     <h2>Using their code default</h2>
@@ -524,6 +542,11 @@ _HTML = r"""<!doctype html>
   }
   // --- the tool sidebar --------------------------------------------------
   var TOOLS = [];                       // registered in code, from the API
+  var FORWARDING = Object.create(null); // those whose code acts as the caller, from the API
+  var waitEl = document.getElementById("t-wait");
+  var waitHead = document.getElementById("t-wait-h");
+  var strayEl = document.getElementById("t-stray");
+  var strayHead = document.getElementById("t-stray-h");
   var onEl = document.getElementById("t-on");
   var offEl = document.getElementById("t-off");
   var badEl = document.getElementById("t-bad");
@@ -592,33 +615,50 @@ _HTML = r"""<!doctype html>
     if (v.forwards_to) { out += " -> " + v.forwards_to; }
     return out;
   }
+  // Which list a registered tool belongs in, and the one place that decides it.
+  // Delegation comes first, because it is what refuses calls. A tool whose code
+  // acts as the caller and has no forwards_to is deployed with no target yet:
+  // every call to it is refused until one is set. A forwards_to on a tool whose
+  // code does not declare that it forwards is a grant nothing declared uses.
+  // Only a document that parses can say whether a tool has a target, so while
+  // it does not, every tool keeps to whether the text names it. A tool the
+  // document leaves out keeps its code default, which names no target.
+  function placeOf(t, named, doc, v) {
+    if (doc) {
+      var target = v !== null && typeof v === "object" && !Array.isArray(v) && !!v.forwards_to;
+      if (FORWARDING[t] && !target) { return "wait"; }
+      if (!FORWARDING[t] && target) { return "stray"; }
+    }
+    return named[t] ? "on" : "off";
+  }
   function renderTools() {
     // The value is only knowable when the document parses; the membership is
     // always knowable. Showing one without the other beats showing neither.
     var parsed = null;
     try { parsed = JSON.parse(ta.value); } catch (e) { parsed = null; }
     var named = namedInText(parsed);
+    var doc = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
 
-    onEl.textContent = "";
-    offEl.textContent = "";
+    // Each place is a list and a dot class of the same name, see placeOf.
+    var lists = { wait: waitEl, stray: strayEl, on: onEl, off: offEl };
+    var counts = { wait: 0, stray: 0, on: 0, off: 0 };
+    Object.keys(lists).forEach(function (k) { lists[k].textContent = ""; });
     badEl.textContent = "";
-    var nOn = 0, nOff = 0;
     TOOLS.forEach(function (t) {
+      var v = doc && Object.prototype.hasOwnProperty.call(doc, t) ? doc[t] : null;
+      var place = placeOf(t, named, doc, v);
+      var row = li(t, place, v === null ? "" : describe(v));
       if (named[t]) {
-        var v = parsed && Object.prototype.hasOwnProperty.call(parsed, t) ? parsed[t] : null;
-        var detail = v === null ? "" : describe(v);
-        var row = li(t, "on", detail);
         row.className = "hit";
         row.addEventListener("click", function () { jumpTo(t); });
-        onEl.appendChild(row);
-        nOn++;
-      } else {
-        offEl.appendChild(li(t, "off", ""));
-        nOff++;
       }
+      lists[place].appendChild(row);
+      counts[place]++;
     });
-    if (!nOn) { onEl.appendChild(li("none yet", "off", "")); onEl.firstChild.className = "empty"; }
-    if (!nOff) { offEl.appendChild(li("none", "off", "")); offEl.firstChild.className = "empty"; }
+    waitHead.hidden = counts.wait === 0;
+    strayHead.hidden = counts.stray === 0;
+    if (!counts.on) { onEl.appendChild(li("none yet", "off", "")); onEl.firstChild.className = "empty"; }
+    if (!counts.off) { offEl.appendChild(li("none", "off", "")); offEl.firstChild.className = "empty"; }
 
     // A name that is not a registered tool makes the server refuse the whole
     // PUT, so it is worth surfacing while it is still being typed.
@@ -652,6 +692,8 @@ _HTML = r"""<!doctype html>
       .then(function (d) {
         etag = d.etag;
         TOOLS = (d.tools || []).slice().sort();
+        FORWARDING = Object.create(null);
+        (d.forwarding || []).forEach(function (t) { FORWARDING[t] = true; });
         ta.value = JSON.stringify(d.policy, null, 2);
         refresh();
         show("loaded (etag " + etag + ")", "ok");

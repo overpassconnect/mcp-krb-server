@@ -112,6 +112,36 @@ class SdkSmoke(unittest.TestCase):
         finally:
             mcp_server.authz.ipa_groups = orig
 
+    def test_a_forwarding_tool_without_a_target_says_so(self):
+        # [D1] The one delegation refusal that says why. It names the cause and
+        # where a target is set, and reads unlike require()'s refusal and the
+        # opaque one, both of which send a caller to check their own ticket and
+        # groups. NoTarget is raised before the evidence credential is looked
+        # at, so the hermetic acceptor, which requests none, is enough here.
+        import mcp_server
+        orig = mcp_server.authz.ipa_groups
+        saved = os.environ.get('MCP_DELEGATION')
+        mcp_server.authz.ipa_groups = lambda p: {'mcp-operators'} if p == ALICE else set()
+        os.environ['MCP_DELEGATION'] = '1'
+        try:
+            call = {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+                    'params': {'name': 'trigger_build', 'arguments': {'job': 'nightly'}}}
+            s, b = self._post(call, tok(ALICE))
+            self.assertEqual(s, 200)
+            self.assertIn('trigger_build has no delegation target yet', b)
+            # This test server runs without the editor, so the message says
+            # what makes the policy document readable rather than naming a page
+            # that does not exist.
+            self.assertIn('MCP_AUTHZ_EDITOR', b)
+            self.assertNotIn('cannot act on your behalf', b)
+            self.assertNotIn('not authorized', b)
+        finally:
+            mcp_server.authz.ipa_groups = orig
+            if saved is None:
+                os.environ.pop('MCP_DELEGATION', None)
+            else:
+                os.environ['MCP_DELEGATION'] = saved
+
     def test_tool_call_sees_principal(self):
         # stateless mode: probe whether tools/call works and the tool sees the
         # per-request principal from the ASGI scope.

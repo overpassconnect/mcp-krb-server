@@ -651,8 +651,14 @@ def register(mcp, require, forward_header, register_tool_policy):
         p = require(ctx, 'list_tickets')          # authorize first, always
         h = forward_header(ctx, 'list_tickets')   # optional: act as the caller
         ...
-    register_tool_policy('list_tickets', {'support-staff'})
+    register_tool_policy('list_tickets', {'support-staff'}, forwards=True)
 ```
+
+`forwards=True` says the tool calls `forward_header()`; leave it out for one
+that does not. It grants nothing. The tool's target is `forwards_to` in the
+policy, which a policy admin sets in the editor, and until one is set the editor
+lists the tool as deployed with no target yet, and every call to it is refused
+with a message that says so and names the editor.
 
 Keep that file outside the deployed code directory. `run.sh` converges that
 directory on this repository's file set, so anything left beside the shipped
@@ -665,8 +671,8 @@ Loading is fail-loud. A path that is set but unreadable, unloadable, or missing
 `register()` stops the server at startup rather than quietly serving a tool set
 that lost half its entries. Two limits worth knowing: the invariant test in
 `tests/python/` parses `mcp_server.py` only, so it does not check a site tool's
-`require()` wiring, and delegation targets for site tools still come from
-`MCP_DELEGATION_TARGETS` like any other.
+`require()` wiring, and a site tool's delegation target, like any other, is
+`forwards_to` in the policy document.
 
 ## Repository layout
 

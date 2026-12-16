@@ -21,11 +21,14 @@ class RegisterToolPolicy(unittest.TestCase):
     def setUp(self):
         self._live = dict(authz.TOOL_GROUPS)
         self._default = dict(authz._DEFAULT_TOOL_GROUPS)
+        self._forwarding = set(authz.FORWARDING_TOOLS)
 
     def tearDown(self):
         authz.TOOL_GROUPS = self._live
         authz._DEFAULT_TOOL_GROUPS.clear()
         authz._DEFAULT_TOOL_GROUPS.update(self._default)
+        authz.FORWARDING_TOOLS.clear()
+        authz.FORWARDING_TOOLS.update(self._forwarding)
 
     def test_registers_in_both_maps(self):
         authz.register_tool_policy('site_tool', {'site-group'})
@@ -56,6 +59,48 @@ class RegisterToolPolicy(unittest.TestCase):
                              (None, {'g'}), ('ok', {''})):
             with self.assertRaises(ValueError):
                 authz.register_tool_policy(tool, groups)
+
+    # --- forwards: which tools act as the caller ---------------------------
+    # What lets the editor show a forwarding tool that has no target yet. A tool
+    # deployed without a forwards_to otherwise looks exactly like one that never
+    # forwards, while every call to it is refused.
+
+    def test_forwards_declares_the_tool(self):
+        authz.register_tool_policy('site_tool', {'site-group'}, forwards=True)
+        self.assertIn('site_tool', authz.FORWARDING_TOOLS)
+
+    def test_a_tool_does_not_forward_unless_declared(self):
+        authz.register_tool_policy('site_tool', {'site-group'})
+        self.assertNotIn('site_tool', authz.FORWARDING_TOOLS)
+
+    def test_the_latest_registration_decides_forwarding(self):
+        authz.register_tool_policy('site_tool', {'site-group'}, forwards=True)
+        authz.register_tool_policy('site_tool', {'site-group'})
+        self.assertNotIn('site_tool', authz.FORWARDING_TOOLS)
+
+    def test_declaring_forwarding_grants_no_target(self):
+        # The target stays runtime policy that a policy admin sets. Declared and
+        # without one is the state the editor lists as deployed, no target yet.
+        authz.register_tool_policy('site_tool', {'site-group'}, forwards=True)
+        self.assertNotIn('site_tool', authz.TOOL_TARGETS)
+        authz.reset_policy()
+        self.assertNotIn('site_tool', authz.TOOL_TARGETS)
+        self.assertIn('site_tool', authz.FORWARDING_TOOLS)
+
+    def test_a_target_in_place_of_forwards_is_refused(self):
+        # Read as truthy, a target here would declare the tool and leave its
+        # author believing the target had been set in code.
+        for value in ('HTTP@git.example.internal', 1, None, ['HTTP@git.example.internal']):
+            with self.subTest(forwards=value):
+                with self.assertRaises(ValueError):
+                    authz.register_tool_policy('site_tool', {'site-group'}, forwards=value)
+                self.assertNotIn('site_tool', authz.TOOL_GROUPS)
+                self.assertNotIn('site_tool', authz.FORWARDING_TOOLS)
+
+    def test_forwards_is_keyword_only(self):
+        # A bare True in third place says nothing to the next reader.
+        with self.assertRaises(TypeError):
+            authz.register_tool_policy('site_tool', {'site-group'}, True)
 
 
 class SiteToolsLoader(unittest.TestCase):

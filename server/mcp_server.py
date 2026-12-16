@@ -93,9 +93,16 @@ def forward_header(ctx, tool):
     dangerous: the downstream would attribute the action to the MCP service and
     nobody would notice the attribution was lost.
 
-    The target comes from delegation.TOOL_TARGETS keyed by the tool name. It is
-    never taken from an argument: a caller-chosen target is request forgery with
-    the caller's own identity attached.
+    The target comes from authz.TOOL_TARGETS keyed by the tool name. It is never
+    taken from an argument: a caller-chosen target is request forgery with the
+    caller's own identity attached.
+
+    Two refusals, told apart. A tool the policy gives no target is refused with
+    a message that says so and names where a policy admin sets one, because that
+    is this server's configuration and nothing about the caller. Every other
+    refusal stays 'cannot act on your behalf': a refused ticket, the narrow-
+    evidence check and the KDC's answers say something about the caller or the
+    realm, and [C4] keeps that from them.
 
     Passing SPN_PRINCIPAL lets delegation.is_narrow_evidence() confirm the
     credential is an S4U2Proxy evidence credential composed by this acceptor, and
@@ -103,12 +110,24 @@ def forward_header(ctx, tool):
     could hand us a TGT and reach anything they can reach, allowlist or not."""
     req = ctx.request_context.request
     evidence = req.scope.get(SCOPE_EVIDENCE) if req is not None else None
+    label = str(tool)[:128]
     try:
         return delegation.negotiate_header(evidence, tool, SPN_PRINCIPAL, audit=_audit)
-    except delegation.DelegationError as e:
-        _audit({'event': 'delegate', 'outcome': 'deny', 'tool': str(tool)[:128],
+    except delegation.NoTarget as e:
+        # Worded unlike the refusal below and unlike require()'s 'not
+        # authorized', because both send a caller to check their own ticket and
+        # groups, and here there is nothing of theirs to fix.
+        _audit({'event': 'delegate', 'outcome': 'deny', 'tool': label,
                 'reason': e.reason})
-        raise PermissionError('cannot act on your behalf for tool: ' + str(tool)[:128])
+        raise PermissionError(
+            "%s has no delegation target yet, so it cannot act as you. That is this "
+            "server's configuration, not your permissions: the tool is deployed and "
+            'waits for a policy admin to set its forwards_to %s.'
+            % (label, _WHERE_TARGETS_ARE_SET))
+    except delegation.DelegationError as e:
+        _audit({'event': 'delegate', 'outcome': 'deny', 'tool': label,
+                'reason': e.reason})
+        raise PermissionError('cannot act on your behalf for tool: ' + label)
 # ============================================================================
 
 
@@ -167,9 +186,16 @@ def trigger_build(job: str, ctx: Context) -> str:
     service, and tests/python/test_tool_policy_invariant.py fails the build if
     either literal drifts.
 
-    Inert until an operator sets MCP_DELEGATION=1 and names a target for
-    'trigger_build' in MCP_DELEGATION_TARGETS; without both, forward_header raises
-    and this returns an error rather than quietly acting as the service account.
+    It is declared as forwarding in authz.FORWARDING_TOOLS, and that test fails
+    the build if a tool here calls forward_header without that entry. A site
+    tool declares the same with register_tool_policy(..., forwards=True). The
+    declaration grants nothing; it is what lets the editor show a forwarding
+    tool that has no target yet.
+
+    Inert until an operator sets MCP_DELEGATION=1 and a policy admin gives
+    'trigger_build' a forwards_to in the policy; without both, forward_header
+    raises and this returns an error rather than quietly acting as the service
+    account.
 
     The HTTP call is left as a stub deliberately. Minting the ticket is the part
     that is hard to get right and the part this repo owns; which endpoint your
@@ -198,6 +224,11 @@ def trigger_build(job: str, ctx: Context) -> str:
 #             p = require(ctx, 'my_tool')
 #             ...
 #         register_tool_policy('my_tool', {'some-ipa-group'})
+#
+# A tool that calls forward_header registers with forwards=True. That declares
+# it, and grants nothing: its target is forwards_to in the policy, which only a
+# policy admin sets, and until one is set the editor lists the tool as deployed
+# with no target yet and every call to it says so.
 #
 # Keep that file OUTSIDE the deployed code directory. run.sh converges that
 # directory on this repo's file set, so anything left beside these modules is
@@ -244,6 +275,18 @@ _load_site_tools()
 _inner = mcp.streamable_http_app()
 _editor = authz_editor.build_editor(_audit)
 _root = authz_editor.Dispatch(_inner, _editor) if _editor is not None else _inner
+
+# Where a policy admin sets a tool's forwards_to on this server, for the one
+# delegation refusal that says why (forward_header, above). Decided once, here,
+# by whether the editor was built, which also decides whether the policy
+# document is read at all: without the editor none is loaded, so no tool has a
+# target and the editor is the only answer worth giving.
+_WHERE_TARGETS_ARE_SET = (
+    'in the authz editor at %s%s' % (_editor.public_origin, authz_editor.PATH_HTML)
+    if _editor is not None else
+    'in the policy document, which this server reads only with the authz editor '
+    'on (MCP_AUTHZ_EDITOR)')
+
 # delegation=... is read from the environment, not hardcoded: with MCP_DELEGATION
 # unset the acceptor stays receive-only [C2] and no evidence credential is ever
 # requested, so this is byte-identical to the non-forwarding server.

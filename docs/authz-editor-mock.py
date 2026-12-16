@@ -3,8 +3,9 @@
 
 The page is built from the real template in server/authz_editor.py, so the
 picture cannot drift from the product: only load() is replaced by a canned
-document with example tools, example groups and an example realm. Nothing in it
-comes from a deployment.
+document with example tools, example groups, which of the tools forward, and an
+example realm. Nothing in it comes from a deployment. One forwarding tool has no
+forwards_to, so the picture shows the "deployed, no target yet" list as well.
 
     python3 docs/authz-editor-mock.py light > /tmp/editor-light.html
     python3 docs/authz-editor-mock.py dark  > /tmp/editor-dark.html
@@ -43,21 +44,29 @@ def main():
         "list_pull_requests":  {"groups": ["developers"], "forwards_to": "HTTP@git.example.internal"},
         "review_pull_request": {"groups": ["developers"], "forwards_to": "HTTP@git.example.internal"},
         "merge_pull_request":  {"groups": ["senior-developers"], "forwards_to": "HTTP@git.example.internal"},
+        "close_pull_request":  {"groups": ["developers"]},
         "trigger_build":       {"groups": ["developers", "ops"], "forwards_to": "HTTP@ci.example.internal"},
         "build_status":        {"groups": ["developers", "ops"]},
         "restart_service":     {"groups": ["ops"]},
     }
     tools = sorted(list(policy) + ["build_log", "create_repo", "rotate_secret"])
+    # The tools whose code acts as the caller, as authz.FORWARDING_TOOLS holds
+    # them. close_pull_request is one with no forwards_to above.
+    forwarding = sorted(["list_pull_requests", "review_pull_request", "merge_pull_request",
+                         "close_pull_request", "trigger_build"])
     # The same shape authz.policy_etag() produces: a strong, quoted tag over the
     # canonical policy.
     canon = json.dumps(policy, sort_keys=True, separators=(",", ":"))
     etag = '"' + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32] + '"'
 
-    doc = json.dumps({"etag": etag, "tools": tools, "policy": policy})
+    doc = json.dumps({"etag": etag, "tools": tools, "policy": policy,
+                      "forwarding": forwarding})
     load = ("function load() {\n"
             "    var d = " + doc + ";\n"
             "    etag = d.etag;\n"
             "    TOOLS = (d.tools || []).slice().sort();\n"
+            "    FORWARDING = Object.create(null);\n"
+            "    (d.forwarding || []).forEach(function (t) { FORWARDING[t] = true; });\n"
             "    ta.value = JSON.stringify(d.policy, null, 2);\n"
             "    refresh();\n"
             "    show(\"loaded (etag \" + etag + \")\", \"ok\");\n"

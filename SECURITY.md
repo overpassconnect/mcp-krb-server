@@ -426,7 +426,9 @@ On a workstation that is not joined to the realm, a browser has no ticket to
 answer the challenge with and will prompt in a loop no matter what is typed;
 run the browser where the credential is (client/README.md, "Reaching a
 Kerberos-only web page from Windows"), or drive `/admin/authz.json` with
-`curl --negotiate` and skip the browser entirely.
+`curl --negotiate` and skip the browser entirely. Its `forwarding` field lists the
+tools whose code acts as the caller; one of those without a `forwards_to` in
+`policy` is deployed with no target yet, and the page lists it first.
 
 ### [C6] Bound unauthenticated work
 Status: fixed. Oversized/garbage tokens rejected before crypto; nginx rate/conn
@@ -712,6 +714,30 @@ this repo owns and the part that is hard to get right, while the downstream REST
 shape is site-specific, and a half-guessed request would be a worse starting
 point than none.
 
+A forwarding tool without a target. The code says which tools act as the
+caller: `authz.FORWARDING_TOOLS` names this repository's (`trigger_build`), and
+a site tool declares itself with `register_tool_policy(..., forwards=True)`. The
+declaration grants nothing. `register_tool_policy` takes `True` or `False` there
+and refuses anything else, so a target cannot be written into code by mistake,
+and the target stays `forwards_to` in the policy, set by a policy admin. What
+the declaration buys is that a tool deployed before its target is set can be
+seen. The editor lists a declared tool with no `forwards_to` first, as deployed
+with no target yet, and lists a `forwards_to` on a tool its code does not declare
+under a heading of its own, because that is the direction
+`test_tool_policy_invariant` already calls dangerous: a grant nothing declared
+uses. A call to a tool with no target raises `delegation.NoTarget`, and
+`forward_header` answers it with a message of its own: the tool has no delegation
+target yet, that is the server's configuration and not the caller's
+permissions, and a policy admin sets its `forwards_to` in the editor, whose
+address the message gives. It is the only delegation refusal whose reason reaches
+the caller. That reason is configuration the caller could not change, and it
+names no SPN, ticket, KDC answer or keytab detail, so it discloses nothing [C4]
+withholds. Every other refusal still reads `cannot act on your behalf`, which
+keeps the narrow-evidence check and the KDC's answers opaque to a modified
+client. Before this, a deployment ran seven tools with no target for a month,
+and their callers, told `cannot act on your behalf` as if their own ticket had
+been refused, had nothing to say why.
+
 Prerequisites, all outside this code:
 - a FreeIPA `servicedelegationrule` binding `HTTP/<mcp-host>` to a target list
 - the caller's ticket must be forwardable. Without protocol transition the KDC
@@ -815,7 +841,7 @@ concerns, not code changes in this tree.
     package (from `ipa-client`) while `mcp` and `uvicorn` are pip-only: an isolated
     venv yields a server that starts and then fails every SPNEGO handshake. Verify
     `MemoryDenyWriteExecute=yes` starts with this stack. The bridge stays stdlib.
-12. Tool/auth separation: the authorization policy and group lookup live in `server/authz.py` (security-owned, no SDK dep) - put that file under CODEOWNERS, along with `server/delegation.py` for the forwarding side. The invariant that every `@mcp.tool` calls `require()` with its own name and has a `TOOL_GROUPS` entry is enforced by `tests/python/test_tool_policy_invariant.py`, which runs in the standard suite (`sh tests/run-tests.sh`). It parses `mcp_server.py` instead of importing it, so it cannot skip on a host without the MCP SDK, and it checks the reverse direction too (no `TOOL_GROUPS` key without a tool behind it, since `authz_editor` derives its `known_tools` allowlist from that dict). Deny-by-default still backstops a missing entry; the test is what makes a missing `require()` loud.
+12. Tool/auth separation: the authorization policy and group lookup live in `server/authz.py` (security-owned, no SDK dep) - put that file under CODEOWNERS, along with `server/delegation.py` for the forwarding side. The invariant that every `@mcp.tool` calls `require()` with its own name and has a `TOOL_GROUPS` entry is enforced by `tests/python/test_tool_policy_invariant.py`, which runs in the standard suite (`sh tests/run-tests.sh`). It parses `mcp_server.py` instead of importing it, so it cannot skip on a host without the MCP SDK, and it checks the reverse direction too (no `TOOL_GROUPS` key without a tool behind it, since `authz_editor` derives its `known_tools` allowlist from that dict). Deny-by-default still backstops a missing entry; the test is what makes a missing `require()` loud. A tool that calls `forward_header()` is also declared as forwarding: in `authz.FORWARDING_TOOLS` for this repository's tools, which the same test holds equal to the set that calls it, and with `register_tool_policy(..., forwards=True)` for a site's. Without the declaration, a tool deployed with no target cannot be told apart in the editor from one that never forwards. [D1]
 13. Authz editor stays off unless deliberately enabled ([S4-EDITOR]). `server/authz_editor.py` is disabled by default (no `MCP_AUTHZ_EDITOR`, no dispatcher, no `/admin/*`). If enabled: set `MCP_POLICY_ADMINS` to an exact, tiny principal allowlist (not an IPA group, not `admin@REALM`); give the service a writable `StateDirectory` for the JSON overlay (keeps `ProtectSystem=strict` on the code); uncomment the nginx `location /admin/` block (needed so the app's nonce CSP applies); and put `authz_editor.py` + `MCP_POLICY_ADMINS` under CODEOWNERS. The reviewed in-code `TOOL_GROUPS` remains the fail-safe floor.
 
 14. Windows workstations (`client/setup.ps1`): the kit installs a `wslssh` command and must not alias or replace `ssh` - hijacking `ssh` routes every connection through WSL, where the user's keys, host aliases, `known_hosts` and agent do not exist. The Kerberos ticket cache is a 0600 file cache under the WSL user's `~/.krb5/` (not `/tmp`, wiped on the frequent WSL VM restart; not `/var/tmp`, a 1777 directory where another uid can squat a predictable filename). Workstations are never enrolled in the realm - they only request tickets, so there is nothing to revoke server-side. Because WSL is not enrolled it has no realm CA, so `-CaSha256` is the out-of-band pin that makes the CA install verifiable, and it is now the only out-of-band trust root left in this path. [SC1] The pinned CA also goes into Windows' machine trust store (`Cert:\LocalMachine\Root`): hashed against the pin again on the Windows side, recorded by thumbprint only when the run added it, and taken out by `uninstall.ps1`. That store is machine-wide, so trust in the realm CA reaches every Windows program on the PC and not only WSL; Windows programs that speak HTTPS to realm hosts cannot work without it. The `-Forwardable` switch is off by default and must stay off unless [D1] is deliberately in use. [CL1]
@@ -979,13 +1005,15 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   IPA-group allow/deny matrix incl. the allow path [S2], union semantics, deny-by-
   default, and the nss/SSSD lookup boundary (strict input, fail-closed, local-part).
 - `test_mcp_server.py` - the server (`server/mcp_server.py`) driven over real HTTP:
-  per-tool authz [S2] both deny and allow paths end-to-end, [C1] at the server level.
+  per-tool authz [S2] both deny and allow paths end-to-end, [C1] at the server level,
+  and the refusal a forwarding tool without a target answers with [D1].
 - `test_authz_editor.py` - the optional, disabled-by-default policy editor
   (`server/authz_editor.py`) + the `authz.py` overlay layer [S4-EDITOR]: the
   disabled-by-default / policy-admin-allowlist gate, ambient-credential CSRF
   defenses (Origin/Sec-Fetch/Content-Type), method + If-Match/ETag semantics,
-  schema validation + fail-safe, merge-over-defaults, and the dispatcher's
-  lifespan passthrough.
+  schema validation + fail-safe, merge-over-defaults, the dispatcher's
+  lifespan passthrough, and the `forwarding` list behind the sidebar's
+  delegation states.
 - `test_delegation.py` - on-behalf-of forwarding: off by default, target
   allowlist, evidence handling, and every fail-closed path. `OperatorTargetOverlay`
   covers `MCP_DELEGATION_TARGETS` parsing: malformed entries, non-FQDN and
@@ -998,7 +1026,8 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   expected impersonator, an MIT too old to answer, the OID call raising). The
   fake models both credential kinds rather than only the narrow one, because a
   fake that always produced narrow evidence would let a regression that accepts
-  TGTs pass green. [D1]
+  TGTs pass green. `NoTarget` is the refusal for a tool with no target, the only
+  one whose reason reaches the caller, and no other refusal shares its type. [D1]
 - `test_tool_policy_invariant.py` - AST invariants over `mcp_server.py`, covering
   authorization and forwarding in one file. It enforces checklist item 12 in the
   standard suite instead of by human review: it `ast.parse()`s
@@ -1009,8 +1038,9 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   `known_tools` allowlist). On the forwarding side it asserts that a
   `forward_header` call must pass a literal tool name (never one computable from
   a request), that the literal must be the calling tool's own name, that a
-  forwarding tool must still `require()` first, and that no `TOOL_TARGETS` row may
-  name a tool that cannot forward. [D1]
+  forwarding tool must still `require()` first, that no `TOOL_TARGETS` row may
+  name a tool that cannot forward, and that `authz.FORWARDING_TOOLS` names exactly
+  the tools that call `forward_header`. [D1]
   It parses rather than imports on purpose: importing `mcp_server` pulls in
   `mcp.server.fastmcp`, so an import-based check would *skip* on every box without
   the SDK, which is exactly where nobody is watching.
@@ -1027,7 +1057,7 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
 | [S1] session ≠ bearer | Closed structurally, not behaviourally: the server runs `stateless_http=True`, so no `Mcp-Session-Id` is ever issued or honoured server-side and there is no session-binding behaviour to test. What is tested: `test_mcp_server`: *authenticated initialize*, *tool call sees principal* (each request independently authenticated by the ASGI middleware, the tool reading the per-request principal off the scope), *no auth → 401*, *NTLM → 401*. Client side, `test_mcp_krb_bridge`: *session and protocol headers*, *close sends DELETE with session*, *close is a no-op without session* - the bridge forwards a session id opaquely and never treats it as a credential. |
 | [S2] per-tool IPA-group authz | `test_authz`: full allow/deny matrix (in-group allows, out-of-group denies, unknown tool denied, union, extra groups ignored, fail-closed lookup). `test_mcp_server`: deny and allow paths end-to-end through the SDK. `test_tool_policy_invariant`: every tool actually *reaches* that matrix (leading `require()` with its own name, policy entry present, no phantom entries). |
 | [S4-EDITOR] optional policy editor | `test_authz_editor`: disabled-by-default gate, policy-admin allowlist (separate from the editable policy), CSRF (Origin/Sec-Fetch/Content-Type), If-Match/ETag 412/428, schema-validation + fail-safe-to-last-good, merge-over-defaults, dispatcher lifespan passthrough. |
-| [D1] on-behalf-of forwarding | `test_delegation`: off by default, target allowlist, `MCP_DELEGATION_TARGETS` overlay parsing and its refusal to redirect an in-code row, and the finding-8 control (`ForwardedTgtIsRefused`, `NarrowEvidenceCheck`) with every unresolvable case failing closed. `test_tool_policy_invariant`: literal tool names at `forward_header`, `require()` first, no target row for a non-forwarding tool. `test_mcp_krb_bridge::NeverDelegates`: our own client stays on the narrow side. |
+| [D1] on-behalf-of forwarding | `test_delegation`: off by default, target allowlist, `MCP_DELEGATION_TARGETS` overlay parsing and its refusal to redirect an in-code row, and the finding-8 control (`ForwardedTgtIsRefused`, `NarrowEvidenceCheck`) with every unresolvable case failing closed, and `NoTarget` told apart from every other refusal. `test_tool_policy_invariant`: literal tool names at `forward_header`, `require()` first, no target row for a non-forwarding tool, every forwarding tool declared. `test_site_tools`: `forwards=True` declares and grants no target, and a target in its place is refused. `test_mcp_server`: the no-target refusal's message end-to-end. `test_mcp_krb_bridge::NeverDelegates`: our own client stays on the narrow side. |
 | [CL1] no plaintext / no delegation | client tests: *http:// refused* (to a non-local host; loopback is deliberately allowed and the token never leaves the machine), *fresh token per call*, and `NeverDelegates`: *declared init flags exclude delegation* and *the context actually built requests none*. The second is not redundant: the first would miss a flag added at the call site rather than to `_INIT_FLAGS`. This row previously claimed a delegation test that did not exist; it was written when `-Forwardable` made the property load-bearing rather than incidental. |
 | [SC1] client distribution | No test, because there is no control here to test. The client kit is unsigned by design; what protects it is HTTPS plus a CA pin, and both are properties of the transport and the operator's deployment rather than of code in this tree. [SC1] is an accepted risk, not a passing check: the finding carries the detail, rather than this row. |
 | [NG1] nginx hardening | No unit test: it is a config, verified on the host. `verify.sh` checks 6, 9, 10 and 12 cover the ACME exemption, the unauthenticated challenge, the authenticated round trip and the client files. The open item (missing security headers on the client-distribution block) is not caught by anything automated; see the finding. |

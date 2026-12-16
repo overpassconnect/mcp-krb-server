@@ -166,6 +166,19 @@ class EditorApp(unittest.TestCase):
         self.assertIn('restart_service', tools)
         self.assertEqual(sorted(tools), sorted(set(tools)))
 
+    def test_the_api_reports_which_tools_forward(self):
+        # With the policy this gives each tool its delegation state: a tool in
+        # forwarding with no forwards_to is deployed with no target yet, and
+        # every call to it is refused.
+        s, _, body = run(_call(self.app, 'GET', authz_editor.PATH_API))
+        self.assertEqual(s, 200)
+        d = json.loads(body)
+        self.assertIn('trigger_build', d['forwarding'])
+        self.assertNotIn('whoami', d['forwarding'])
+        self.assertLessEqual(set(d['forwarding']), set(d['tools']))
+        # The shipped state: declared, and no target until an admin sets one.
+        self.assertNotIn('forwards_to', d['policy']['trigger_build'])
+
     # --- happy-path write --------------------------------------------------
     def test_valid_put_updates_policy_and_persists(self):
         s, h, body = self._put({'list_projects': {'groups': ['mcp-users', 'mcp-leads']}})
@@ -437,6 +450,18 @@ class PageTemplate(unittest.TestCase):
         self.assertIn('id="t-on"', src)
         self.assertIn('id="t-off"', src)
         self.assertIn('id="t-bad"', src)
+
+    def test_forwarding_tools_without_a_target_are_listed_first(self):
+        # A tool whose code forwards and that has no forwards_to refuses every
+        # call. It used to look exactly like a tool that never forwards. Which
+        # tools forward comes from the server, like the registered set.
+        src = authz_editor._HTML
+        self.assertLess(src.index('id="t-wait"'), src.index('id="t-on"'))
+        self.assertIn('id="t-stray"', src)
+        self.assertIn('(d.forwarding || [])', src)
+        place = src[src.index('function placeOf'):src.index('function renderTools')]
+        self.assertIn('FORWARDING[t] && !target', place)
+        self.assertIn('!FORWARDING[t] && target', place)
 
     def test_save_is_disabled_while_the_json_is_invalid(self):
         src = authz_editor._HTML

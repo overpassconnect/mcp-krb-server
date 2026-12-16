@@ -150,6 +150,17 @@ class DelegationError(Exception):
         self.reason = reason
 
 
+class NoTarget(DelegationError):
+    """The policy gives this tool no target, so there is nowhere to forward to.
+
+    Its own class because it is the one refusal whose reason the caller is told
+    (mcp_server.forward_header). That reason is this server's configuration:
+    nothing about the caller, their ticket, the KDC or the keytab, which are what
+    [C4] keeps from them. Reported in the same words as every other refusal, it
+    read like a refused ticket, and the people it happened to went looking at
+    their own tickets and groups while the tool waited for a target."""
+
+
 def enabled():
     """True only when the operator has deliberately switched this on. Checked at
     every call rather than cached, so a misconfigured process cannot drift into
@@ -168,7 +179,7 @@ def target_for(tool):
         raise DelegationError('delegation-disabled')
     allowed = _targets().get(tool)
     if not allowed:
-        raise DelegationError('no-target-policy')
+        raise NoTarget('no-target-policy')
     if len(allowed) > _MAX_TARGETS_PER_TOOL:
         raise DelegationError('too-many-targets')
     if len(allowed) != 1:

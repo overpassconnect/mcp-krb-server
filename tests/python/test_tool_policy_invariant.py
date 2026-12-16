@@ -243,6 +243,17 @@ class ForwardHeaderIsGatedTheSameWay(unittest.TestCase):
                 self.assertTrue(_require_calls(body[0]),
                                 '%s forwards but does not call require() first' % fn.name)
 
+    def test_every_forwarding_tool_is_declared_and_only_those(self):
+        # authz.FORWARDING_TOOLS is what lets the editor show a forwarding tool
+        # that has no target yet. A tool here that calls forward_header without
+        # an entry looks, in the editor, like one that never forwards, which is
+        # the gap the set exists to close; an entry with no forward_header
+        # behind it would be listed as refusing calls it never makes.
+        forwarding = {fn.name for fn in TOOLS if _forward_calls(fn)}
+        self.assertTrue(forwarding, 'no tool here calls forward_header, so this '
+                                    'check passes vacuously')
+        self.assertEqual(forwarding, set(authz.FORWARDING_TOOLS))
+
     def test_no_target_policy_row_names_a_tool_that_cannot_forward(self):
         # Deliberately this direction, not the other one. A forwarding tool with no
         # target is FINE and is the shipped state: it fails closed at runtime until

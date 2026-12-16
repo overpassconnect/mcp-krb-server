@@ -87,6 +87,15 @@ class OffByDefault(Base):
             delegation.target_for('t')
         self.assertEqual(c.exception.reason, 'delegation-disabled')
 
+    def test_disabled_is_not_reported_as_a_missing_target(self):
+        # With the switch off, a tool that also has no target refuses for the
+        # switch. Only NoTarget is explained to the caller, and "set a target"
+        # would be the wrong advice here.
+        with self.assertRaises(delegation.DelegationError) as c:
+            delegation.target_for('nope')
+        self.assertEqual(c.exception.reason, 'delegation-disabled')
+        self.assertNotIsInstance(c.exception, delegation.NoTarget)
+
     def test_negotiate_header_denies_when_disabled(self):
         authz.TOOL_TARGETS['t'] = frozenset({TARGET})
         with self.assertRaises(delegation.DelegationError):
@@ -107,6 +116,29 @@ class TargetPolicy(Base):
         with self.assertRaises(delegation.DelegationError) as c:
             delegation.target_for('nope')
         self.assertEqual(c.exception.reason, 'no-target-policy')
+
+    def test_no_target_is_its_own_refusal(self):
+        # mcp_server.forward_header tells the caller the reason for this refusal
+        # alone, so it is told apart by its type, and it is still a
+        # DelegationError for everything that catches those.
+        self.enable()
+        with self.assertRaises(delegation.NoTarget) as c:
+            delegation.target_for('nope')
+        self.assertIsInstance(c.exception, delegation.DelegationError)
+        self.assertEqual(c.exception.reason, 'no-target-policy')
+
+    def test_other_refusals_are_not_no_target(self):
+        # They stay opaque to the caller, so none of them may share the type.
+        self.enable()
+        cases = {'ambiguous-target': frozenset({TARGET, 'HTTP@other.example.internal'}),
+                 'invalid-target-spn': frozenset({'HTTP@'})}
+        for reason, targets in cases.items():
+            with self.subTest(reason=reason):
+                authz.TOOL_TARGETS['t'] = targets
+                with self.assertRaises(delegation.DelegationError) as c:
+                    delegation.target_for('t')
+                self.assertEqual(c.exception.reason, reason)
+                self.assertNotIsInstance(c.exception, delegation.NoTarget)
 
     def test_allowed_tool_returns_its_target(self):
         self.enable()
@@ -134,7 +166,7 @@ class TargetPolicy(Base):
     def test_empty_target_set_denied(self):
         self.enable()
         authz.TOOL_TARGETS['t'] = frozenset()
-        with self.assertRaises(delegation.DelegationError) as c:
+        with self.assertRaises(delegation.NoTarget) as c:
             delegation.target_for('t')
         self.assertEqual(c.exception.reason, 'no-target-policy')
 

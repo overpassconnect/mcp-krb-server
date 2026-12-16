@@ -125,14 +125,33 @@ _MAX_POLICY_BYTES = 256 * 1024
 #
 # It is deliberately NOT settable by register_tool_policy(). A tool declaring its
 # own forwarding target is the caller-chosen-target hole wearing a different hat:
-# the point of this map is that somebody other than the tool author decides.
+# the point of this map is that somebody other than the tool author decides. All
+# a tool may say there is THAT it forwards (FORWARDING_TOOLS, below), which grants
+# nothing.
 TOOL_TARGETS = {}
 _DEFAULT_TOOL_TARGETS = {}   # in-code defaults; this repo ships none
+
+# The tools whose code acts as the caller, that is, calls forward_header(). Named
+# here for the tools this repository ships; a site's tools add themselves with
+# register_tool_policy(..., forwards=True).
+#
+# A fact about code, never a grant. A tool named here may forward nowhere until
+# somebody with write access to the policy gives it a forwards_to. What the set
+# buys is that such a tool can be SEEN. Without it a tool deployed with no target
+# looked, in the editor, exactly like one that never forwards, and every call to
+# it was refused in the same words as a refused ticket. One deployment ran seven
+# tools like that for a month before anyone could say why they refused.
+#
+# The editor shows each tool by the pair this set and TOOL_TARGETS make: declared
+# with a target (it forwards), declared without one (deployed, no target yet), a
+# target on a tool not declared here (a grant nothing declared uses, the direction
+# tests/python/test_tool_policy_invariant.py calls dangerous), and neither.
+FORWARDING_TOOLS = {'trigger_build'}
 
 _policy_lock = threading.Lock()   # serialises validate + persist + rebind
 
 
-def register_tool_policy(tool, groups):
+def register_tool_policy(tool, groups, *, forwards=False):
     """Add a policy entry for a tool defined outside this file.
 
     A site extension (MCP_SITE_TOOLS, see mcp_server.py) adds tools that are not
@@ -144,6 +163,15 @@ def register_tool_policy(tool, groups):
     an entry added only to the live map would vanish the first time the optional
     editor saved or reloaded, and the tool would start denying for no visible
     reason.
+
+    forwards=True declares that the tool acts as the caller downstream, that is,
+    calls forward_header(). It puts the tool in FORWARDING_TOOLS and grants
+    nothing: the target stays runtime policy that a policy admin sets as
+    forwards_to, and a declared tool without one is what the editor lists as
+    deployed with no target yet. It is True or False and nothing else, so a
+    target written here is refused rather than read as yes, which would leave
+    its author believing a target had been set in code. The latest registration
+    of a name decides this, as it decides the groups.
 
     What this does not do is widen anything by itself: a site tool still gets an
     explicit group set, chosen by whoever wrote the site file, and everything
@@ -160,11 +188,19 @@ def register_tool_policy(tool, groups):
         if len(groups) > _MAX_GROUPS_PER_TOOL:
             raise ValueError('too many groups for %r' % (tool,))
         groups = frozenset(groups)
+    if not isinstance(forwards, bool):
+        raise ValueError(
+            'forwards for %r is True or False. A forwarding target is not set in '
+            'code: it is forwards_to in the policy, set by a policy admin' % (tool,))
     with _policy_lock:
         if len(_DEFAULT_TOOL_GROUPS) >= _MAX_TOOLS and tool not in _DEFAULT_TOOL_GROUPS:
             raise ValueError('too many tools')
         _DEFAULT_TOOL_GROUPS[tool] = groups
         TOOL_GROUPS[tool] = groups
+        if forwards:
+            FORWARDING_TOOLS.add(tool)
+        else:
+            FORWARDING_TOOLS.discard(tool)
 
 
 
