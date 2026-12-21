@@ -442,9 +442,11 @@ tool takes them on its next call.
   parameters), exact size (Content-Length required and equal; a longer body is
   cut off and discarded), and SHA-256 when given. A failed send leaves nothing
   and may be repeated until the slot expires.
-- **Bounded.** 15-minute slots held in memory, 20 open per principal, a spool
-  quota counted when a slot opens, a per-file cap the tool can only narrow. nginx
-  lifts its 1 MB body cap for `PUT /uploads/` alone, to the same per-file cap,
+- **Bounded.** Slots held in memory for a set time, a set number open per
+  principal, a spool quota counted when a slot opens, a per-file cap the tool can
+  only narrow; each a site.env key with a default (README). nginx lifts its 1 MB
+  body cap for `PUT /uploads/` alone, to the per-file cap run.sh renders from the
+  same value the server reads,
   and streams the body ([C6]); the server answers 401 from the headers, before
   reading any of it.
 - **Never interpreted here.** Bytes land in the unit's private CacheDirectory

@@ -38,6 +38,12 @@ RuntimeDirectory=mcp-server
 # directory, owned by the service, private, and emptied by the server at start.
 CacheDirectory=mcp-server
 CacheDirectoryMode=0700
+# Its limits, which run.sh fills from site.env (defaults when unset), so the
+# server and nginx's cap always hold the same numbers.
+# Environment=MCP_UPLOAD_MAX_BYTES=67108864
+# Environment=MCP_UPLOAD_SPOOL_BYTES=1073741824
+# Environment=MCP_UPLOAD_TTL=900
+# Environment=MCP_UPLOAD_MAX_OPEN=20
 # 0755, NOT 0750: nginx (www-data) must traverse this directory to reach the
 # socket. With 0750 the socket exists but nginx fails with 502 'No such file or
 # directory', which is a confusing way to say 'permission denied on the parent'.

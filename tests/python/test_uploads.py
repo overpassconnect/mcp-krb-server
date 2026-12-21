@@ -143,7 +143,7 @@ class Open(Base):
 
     def test_open_slots_per_principal(self):
         self.up.spool_bytes = 10**9
-        for _ in range(uploads.MAX_OPEN_PER_PRINCIPAL):
+        for _ in range(uploads.DEFAULT_MAX_OPEN):
             self.open(size=1)
         with self.assertRaises(uploads.UploadError) as e:
             self.open(size=1)
@@ -335,7 +335,7 @@ async def _put_then_disconnect(app, path, body, chunks):
 
 class Environment(unittest.TestCase):
     _ENV = ('MCP_UPLOAD_DIR', 'MCP_UPLOAD_MAX_BYTES', 'MCP_UPLOAD_SPOOL_BYTES',
-            'MCP_UPLOAD_TTL', 'MCP_PUBLIC_ORIGIN')
+            'MCP_UPLOAD_TTL', 'MCP_UPLOAD_MAX_OPEN', 'MCP_PUBLIC_ORIGIN')
 
     def setUp(self):
         self.saved = {k: os.environ.pop(k, None) for k in self._ENV}
@@ -361,6 +361,74 @@ class Environment(unittest.TestCase):
                          ('https://tools.example.internal', '/x', 10, 60))
 
 
+class Limits(unittest.TestCase):
+    """The site.env keys, read by one parser for the server and for run.sh."""
+
+    def test_defaults(self):
+        self.assertEqual(uploads.limits({}), (64 * 1024 ** 2, 1024 ** 3, 900, 20))
+
+    def test_sizes_as_nginx_writes_them(self):
+        for text, size in (('67108864', 67108864), ('512k', 512 * 1024), ('2G', 2 * 1024 ** 3),
+                           (' 100m ', 100 * 1024 ** 2), ('50g', 50 * 1024 ** 3)):
+            with self.subTest(text=text):
+                self.assertEqual(uploads.parse_size('X', text), size)
+        for bad in ('0', '064m', '1.5g', '10t', '-1', 'm', '1 m', '1e9', '9' * 16):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as e:
+                    uploads.parse_size('MCP_UPLOAD_MAX_BYTES', bad)
+                self.assertIn('MCP_UPLOAD_MAX_BYTES', str(e.exception))
+
+    def test_set_values(self):
+        env = {'MCP_UPLOAD_MAX_BYTES': '2g', 'MCP_UPLOAD_SPOOL_BYTES': '20g',
+               'MCP_UPLOAD_TTL': '3600', 'MCP_UPLOAD_MAX_OPEN': '5'}
+        self.assertEqual(uploads.limits(env), (2 * 1024 ** 3, 20 * 1024 ** 3, 3600, 5))
+
+    def test_a_larger_file_raises_the_default_spool(self):
+        self.assertEqual(uploads.limits({'MCP_UPLOAD_MAX_BYTES': '4g'})[1], 4 * 1024 ** 3)
+
+    def test_refusals_name_the_key(self):
+        for env, key in (({'MCP_UPLOAD_MAX_BYTES': '2g', 'MCP_UPLOAD_SPOOL_BYTES': '1g'}, 'MCP_UPLOAD_SPOOL_BYTES'),
+                         ({'MCP_UPLOAD_TTL': '59'}, 'MCP_UPLOAD_TTL'),
+                         ({'MCP_UPLOAD_TTL': '15m'}, 'MCP_UPLOAD_TTL'),
+                         ({'MCP_UPLOAD_MAX_OPEN': '0'}, 'MCP_UPLOAD_MAX_OPEN')):
+            with self.subTest(env=env):
+                with self.assertRaises(ValueError) as e:
+                    uploads.limits(env)
+                self.assertIn(key, str(e.exception))
+
+    def test_max_open_is_applied(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            up = uploads.Uploads(tmp, 'https://h', max_open=2, audit=lambda e: None)
+            args = dict(filename='a.png', size=1, content_type='image/png', allowed_types={'image/png'})
+            up.open(ALICE, **args)
+            up.open(ALICE, **args)
+            with self.assertRaises(uploads.UploadError) as e:
+                up.open(ALICE, **args)
+            self.assertEqual(e.exception.code, 'TOO_MANY_OPEN')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_inconsistent_limits_refused(self):
+        with self.assertRaises(ValueError):
+            uploads.Uploads('/x', 'https://h', max_bytes=10, spool_bytes=5)
+
+    def test_command_line_for_run_sh(self):
+        import subprocess
+        script = os.path.join(REPO, 'server', 'uploads.py')
+        env = dict(os.environ, MCP_UPLOAD_MAX_BYTES='256m', MCP_UPLOAD_TTL='', MCP_UPLOAD_SPOOL_BYTES='',
+                   MCP_UPLOAD_MAX_OPEN='')
+        out = subprocess.run([sys.executable, '-I', script, 'limits'], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [str(256 * 1024 ** 2), str(1024 ** 3), '900', '20'])
+        env['MCP_UPLOAD_MAX_BYTES'] = '64 MB'
+        out = subprocess.run([sys.executable, '-I', script, 'limits'], env=env,
+                             capture_output=True, text=True)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('MCP_UPLOAD_MAX_BYTES', out.stderr)
+
+
 class Wiring(unittest.TestCase):
     """What the server, the unit and nginx must agree on."""
 
@@ -380,11 +448,19 @@ class Wiring(unittest.TestCase):
         src = self.read('server', 'mcp_server.py')
         self.assertIn("'uploads' in inspect.signature(register).parameters", src)
 
-    def test_nginx_cap_equals_the_servers(self):
+    def test_run_sh_renders_one_value_into_unit_and_nginx(self):
+        run = self.read('server', 'install', 'run.sh')
+        self.assertIn('"$SERVERDIR/uploads.py" limits', run)
+        self.assertIn('s/{{UPLOAD_MAX_BYTES}}/$UPLOAD_MAX_BYTES/g', run)
+        unit = self.read('server', 'install', 'mcp-server.service')
+        for key in ('MAX_BYTES', 'SPOOL_BYTES', 'TTL', 'MAX_OPEN'):
+            self.assertIn('# Environment=MCP_UPLOAD_%s=' % key, unit)
+            self.assertIn('MCP_UPLOAD_%s' % key, self.read('server', 'install', 'site.env.example'))
+
+    def test_nginx_cap_is_the_rendered_value(self):
         vhost = self.read('server', 'install', 'nginx-mcp.nginx')
         block = re.search(r'location \^~ /uploads/ \{(.*?)\n    \}', vhost, re.S).group(1)
-        mib = int(re.search(r'client_max_body_size (\d+)m;', block).group(1))
-        self.assertEqual(mib * 1024 * 1024, uploads.DEFAULT_MAX_BYTES)
+        self.assertIn('client_max_body_size {{UPLOAD_MAX_BYTES}};', block)
         self.assertIn('proxy_request_buffering off;', block)
         self.assertIn('limit_except PUT', block)
         self.assertIn('client_max_body_size 1m;', vhost)       # everything else keeps the 1 MB cap

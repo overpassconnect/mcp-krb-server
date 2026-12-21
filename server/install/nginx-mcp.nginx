@@ -132,12 +132,12 @@ server {
     # existing Cache-Control. Tracked as an open item; see the report for step (c).
 
     # Files sent to tools (server/uploads.py, README "Files a tool receives").
-    # The one place the 1 MB cap is lifted, to MCP_UPLOAD_MAX_BYTES (keep the two
-    # equal). The body streams to the server, which checks Kerberos and the slot
+    # The one place the 1 MB cap is lifted, to MCP_UPLOAD_MAX_BYTES from site.env:
+    # run.sh writes the same number here and into the unit. The body streams to the server, which checks Kerberos and the slot
     # from the headers before it reads a byte, and refuses anything but the
     # declared size.
     location ^~ /uploads/ {
-        client_max_body_size 64m;
+        client_max_body_size {{UPLOAD_MAX_BYTES}};
         client_body_timeout  120s;
         limit_except PUT { deny all; }
         proxy_pass http://unix:/run/mcp-server/mcp.sock;

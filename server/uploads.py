@@ -64,10 +64,15 @@ _NAME_MAX = 255
 _CHUNK = 64 * 1024
 
 DEFAULT_DIR = '/var/cache/mcp-server/uploads'
-DEFAULT_MAX_BYTES = 64 * 1024 * 1024        # nginx's location /uploads/ cap must match
+# Defaults only; each is a site.env key (from_environment, `limits` below). Sized
+# for documents and pictures on a host whose disk nobody planned for files; a
+# deployment that takes video or datasets raises them.
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_SPOOL_BYTES = 1024 * 1024 * 1024
 DEFAULT_TTL = 15 * 60
-MAX_OPEN_PER_PRINCIPAL = 20
+DEFAULT_MAX_OPEN = 20
+_SIZE = re.compile(r'^([1-9][0-9]{0,14})([kmg]?)$')
+_UNITS = {'': 1, 'k': 1024, 'm': 1024 ** 2, 'g': 1024 ** 3}
 
 
 class UploadError(Exception):
@@ -140,12 +145,18 @@ class Uploads:
 
     def __init__(self, directory, public_origin, max_bytes=DEFAULT_MAX_BYTES,
                  spool_bytes=DEFAULT_SPOOL_BYTES, ttl=DEFAULT_TTL, audit=None,
-                 clock=time.time):
+                 clock=time.time, max_open=DEFAULT_MAX_OPEN):
         self.directory = directory
         self.public_origin = public_origin.rstrip('/')
         self.max_bytes = int(max_bytes)
         self.spool_bytes = int(spool_bytes)
         self.ttl = int(ttl)
+        self.max_open = int(max_open)
+        if min(self.max_bytes, self.spool_bytes, self.ttl, self.max_open) < 1:
+            raise ValueError('upload limits must be positive')
+        if self.spool_bytes < self.max_bytes:
+            raise ValueError('the spool (%d bytes) cannot hold one largest file (%d bytes)'
+                             % (self.spool_bytes, self.max_bytes))
         self.audit = audit or _default_audit
         self.clock = clock
         self._slots = {}
@@ -219,7 +230,7 @@ class Uploads:
         with self._lock:
             now = self.clock()
             self._sweep(now)
-            if sum(1 for s in self._slots.values() if s.principal == principal) >= MAX_OPEN_PER_PRINCIPAL:
+            if sum(1 for s in self._slots.values() if s.principal == principal) >= self.max_open:
                 raise UploadError('TOO_MANY_OPEN')
             if sum(s.size for s in self._slots.values()) + size > self.spool_bytes:
                 raise UploadError('SPOOL_FULL')
@@ -386,27 +397,80 @@ class Dispatch:
             await self.default_app(scope, receive, send)
 
 
+def parse_size(name, text):
+    """A size as nginx writes one: bytes, or a whole number of k, m or g (powers of
+    1024, either case). One parser for the server and for run.sh, which renders
+    the same value into nginx's cap, so the two cannot disagree."""
+    m = _SIZE.match(str(text).strip().lower())
+    if not m:
+        raise ValueError('%s is %r. Want a size like 67108864, 64m or 2g.' % (name, text))
+    return int(m.group(1)) * _UNITS[m.group(2)]
+
+
+def _whole(name, text, low, high):
+    text = str(text).strip()
+    if not text.isdigit() or not low <= int(text) <= high:
+        raise ValueError('%s is %r. Want a whole number from %d to %d.' % (name, text, low, high))
+    return int(text)
+
+
+def limits(environ=None):
+    """The upload limits a deployment set, checked: (max_bytes, spool_bytes, ttl,
+    max_open). Unset keys take the defaults. Raises ValueError naming the key.
+
+      MCP_UPLOAD_MAX_BYTES    largest file a slot may take (default 64m). run.sh
+                              writes the same number into nginx's
+                              `location ^~ /uploads/` client_max_body_size.
+      MCP_UPLOAD_SPOOL_BYTES  all open slots together, reserved at open (default
+                              1g); at least MCP_UPLOAD_MAX_BYTES.
+      MCP_UPLOAD_TTL          seconds a slot stays open (default 900; 60 to 86400)
+      MCP_UPLOAD_MAX_OPEN     open slots per principal (default 20; 1 to 10000)"""
+    env = os.environ if environ is None else environ
+    get = lambda k: (env.get(k) or '').strip()
+    max_bytes = parse_size('MCP_UPLOAD_MAX_BYTES', get('MCP_UPLOAD_MAX_BYTES')) \
+        if get('MCP_UPLOAD_MAX_BYTES') else DEFAULT_MAX_BYTES
+    spool = parse_size('MCP_UPLOAD_SPOOL_BYTES', get('MCP_UPLOAD_SPOOL_BYTES')) \
+        if get('MCP_UPLOAD_SPOOL_BYTES') else max(DEFAULT_SPOOL_BYTES, max_bytes)
+    ttl = _whole('MCP_UPLOAD_TTL', get('MCP_UPLOAD_TTL'), 60, 86400) \
+        if get('MCP_UPLOAD_TTL') else DEFAULT_TTL
+    max_open = _whole('MCP_UPLOAD_MAX_OPEN', get('MCP_UPLOAD_MAX_OPEN'), 1, 10000) \
+        if get('MCP_UPLOAD_MAX_OPEN') else DEFAULT_MAX_OPEN
+    if spool < max_bytes:
+        raise ValueError('MCP_UPLOAD_SPOOL_BYTES (%d bytes) is smaller than '
+                         'MCP_UPLOAD_MAX_BYTES (%d bytes), so no slot of the largest '
+                         'size could ever open.' % (spool, max_bytes))
+    return max_bytes, spool, ttl, max_open
+
+
 def from_environment(spn, audit=None):
-    """The server's Uploads, configured from the environment:
+    """The server's Uploads, configured from the environment: the limits above,
+    plus
 
       MCP_UPLOAD_DIR          spool directory (default /var/cache/mcp-server/uploads,
-                              the unit's CacheDirectory)
-      MCP_UPLOAD_MAX_BYTES    largest file a slot may take (default 64 MiB; keep
-                              nginx's `location /uploads/` client_max_body_size equal)
-      MCP_UPLOAD_SPOOL_BYTES  all open slots together (default 1 GiB)
-      MCP_UPLOAD_TTL          seconds a slot stays open (default 900)
+                              the unit's CacheDirectory; elsewhere it must be
+                              writable under ProtectSystem=strict)
       MCP_PUBLIC_ORIGIN       where clients reach this server; default
                               https://<the host in MCP_SPN>
 
-    The spool is created on a tool's first open(), so a server whose tools never
-    take files writes nothing."""
+    A bad value stops the server at start, naming the key. The spool is created
+    on a tool's first open(), so a server whose tools never take files writes
+    nothing."""
     host = spn.partition('@')[2]
     origin = os.environ.get('MCP_PUBLIC_ORIGIN', '').strip() or 'https://' + host
+    max_bytes, spool, ttl, max_open = limits()
     return Uploads(
         os.environ.get('MCP_UPLOAD_DIR', '').strip() or DEFAULT_DIR,
-        origin,
-        max_bytes=int(os.environ.get('MCP_UPLOAD_MAX_BYTES') or DEFAULT_MAX_BYTES),
-        spool_bytes=int(os.environ.get('MCP_UPLOAD_SPOOL_BYTES') or DEFAULT_SPOOL_BYTES),
-        ttl=int(os.environ.get('MCP_UPLOAD_TTL') or DEFAULT_TTL),
+        origin, max_bytes=max_bytes, spool_bytes=spool, ttl=ttl, max_open=max_open,
         audit=audit,
     )
+
+
+if __name__ == '__main__':
+    # `python3 uploads.py limits`: run.sh checks site.env's values with the same
+    # parser the server uses and prints them as bytes and seconds, one per line.
+    if sys.argv[1:] != ['limits']:
+        sys.exit('usage: uploads.py limits')
+    try:
+        print('\n'.join(str(v) for v in limits()))
+    except ValueError as e:
+        sys.exit(str(e))

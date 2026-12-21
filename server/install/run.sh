@@ -1127,6 +1127,29 @@ sed -i "s|^# *Environment=MCP_PUBLIC_ORIGIN=.*|Environment=MCP_PUBLIC_ORIGIN=$MC
 grep -q '^Environment=MCP_PUBLIC_ORIGIN=' "$RENDER/mcp-server.service" \
     || die "the unit template has no '# Environment=MCP_PUBLIC_ORIGIN=' line to fill in."
 
+# Files a tool receives: their limits, checked by the server's own parser
+# (uploads.py) and written as plain numbers into the unit and, for the file
+# size, into nginx's cap on /uploads/, so the three cannot disagree.
+_upload_limits="$(env MCP_UPLOAD_MAX_BYTES="${MCP_UPLOAD_MAX_BYTES:-}" \
+    MCP_UPLOAD_SPOOL_BYTES="${MCP_UPLOAD_SPOOL_BYTES:-}" \
+    MCP_UPLOAD_TTL="${MCP_UPLOAD_TTL:-}" MCP_UPLOAD_MAX_OPEN="${MCP_UPLOAD_MAX_OPEN:-}" \
+    /usr/bin/python3 -I "$SERVERDIR/uploads.py" limits 2>&1)" \
+    || die "upload limits in $SITE_ENV: $_upload_limits"
+UPLOAD_MAX_BYTES="$(printf '%s\n' "$_upload_limits" | sed -n 1p)"
+UPLOAD_SPOOL_BYTES="$(printf '%s\n' "$_upload_limits" | sed -n 2p)"
+UPLOAD_TTL="$(printf '%s\n' "$_upload_limits" | sed -n 3p)"
+UPLOAD_MAX_OPEN="$(printf '%s\n' "$_upload_limits" | sed -n 4p)"
+for _kv in MAX_BYTES="$UPLOAD_MAX_BYTES" SPOOL_BYTES="$UPLOAD_SPOOL_BYTES" \
+           TTL="$UPLOAD_TTL" MAX_OPEN="$UPLOAD_MAX_OPEN"; do
+    _k="${_kv%%=*}"; _v="${_kv#*=}"
+    case "$_v" in ''|*[!0-9]*) die "upload limit MCP_UPLOAD_$_k came out as '$_v'." ;; esac
+    sed -i "s|^# *Environment=MCP_UPLOAD_$_k=.*|Environment=MCP_UPLOAD_$_k=$_v|" \
+        "$RENDER/mcp-server.service"
+    grep -qx "Environment=MCP_UPLOAD_$_k=$_v" "$RENDER/mcp-server.service" \
+        || die "the unit template has no '# Environment=MCP_UPLOAD_$_k=' line to fill in."
+done
+say "uploads: up to $UPLOAD_MAX_BYTES bytes a file, $UPLOAD_SPOOL_BYTES in all, ${UPLOAD_TTL}s a slot, $UPLOAD_MAX_OPEN open each"
+
 case "$(printf '%s' "${MCP_AUTHZ_EDITOR:-}" | tr '[:upper:]' '[:lower:]')" in
     ''|0|false|no|off) AUTHZ_EDITOR_ON=0 ;;
     1|true|yes|on)     AUTHZ_EDITOR_ON=1 ;;
@@ -1304,6 +1327,7 @@ fi
 sed -e "s/{{MCP_FQDN}}/$FQDN/g" \
     -e "s#{{CERTDIR}}#$CERTDIR#g" \
     -e "s#{{WEBROOT}}#$WEBROOT#g" \
+    -e "s/{{UPLOAD_MAX_BYTES}}/$UPLOAD_MAX_BYTES/g" \
     "$INSTALLDIR/nginx-mcp.nginx" > "$RENDER/mcp.conf"
 
 # Spliced with awk, not sed: the block is multi-line and contains the characters
