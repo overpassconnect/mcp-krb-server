@@ -712,10 +712,20 @@ is not a credential: only the principal who opened the slot may send to it or
 take from it. A slot takes one file of the declared type and exact size (and
 SHA-256, when `open()` was given one), lives 15 minutes in the server's memory,
 and its file is deleted once taken. The server never decodes what it receives;
-checking the content is the job of the service it is meant for. Limits:
-`MCP_UPLOAD_MAX_BYTES` (64 MiB, equal to nginx's `location /uploads/` cap),
-`MCP_UPLOAD_SPOOL_BYTES` (1 GiB across open slots), `MCP_UPLOAD_TTL` (900 s),
-`MCP_UPLOAD_DIR` (the unit's `CacheDirectory`); the address is
+checking the content is the job of the service it is meant for.
+
+Every limit is a site.env key; `run.sh` checks them with the server's own parser
+and writes the file size into nginx's cap on `/uploads/` too:
+
+| key | default | |
+|---|---|---|
+| `MCP_UPLOAD_MAX_BYTES` | `64m` | largest file; a tool's `max_bytes` can only narrow it |
+| `MCP_UPLOAD_SPOOL_BYTES` | `1g` | all open slots together, reserved at open; disk the host needs free |
+| `MCP_UPLOAD_TTL` | `900` | seconds a slot stays open |
+| `MCP_UPLOAD_MAX_OPEN` | `20` | open slots per principal |
+
+Sizes are bytes or `k`/`m`/`g`, as nginx writes them. Files are spooled in the
+unit's `CacheDirectory`, `/var/cache/mcp-server/uploads`. The address is
 `MCP_PUBLIC_ORIGIN`, else `https://<host in MCP_SPN>`. [SECURITY.md [U1]](SECURITY.md#u1-files-sent-to-tools)
 has the reasoning.
 
