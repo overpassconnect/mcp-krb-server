@@ -19,6 +19,7 @@
 /server/authz.py           @stamstergios @overpassconnect
 /server/authz_editor.py    @stamstergios @overpassconnect
 /server/delegation.py      @stamstergios @overpassconnect
+/server/uploads.py         @stamstergios @overpassconnect
 /server/mcp_server.py      @stamstergios @overpassconnect
 /SECURITY.md               @stamstergios @overpassconnect
 

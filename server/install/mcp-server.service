@@ -34,6 +34,10 @@ Environment=MCP_LISTEN=/run/mcp-server/mcp.sock
 # Realm gate read by authz.py (must match the SPN above).
 Environment=MCP_REALM=EXAMPLE.INTERNAL
 RuntimeDirectory=mcp-server
+# The spool for files sent to tools (server/uploads.py): disposable, so a cache
+# directory, owned by the service, private, and emptied by the server at start.
+CacheDirectory=mcp-server
+CacheDirectoryMode=0700
 # 0755, NOT 0750: nginx (www-data) must traverse this directory to reach the
 # socket. With 0750 the socket exists but nginx fails with 502 'No such file or
 # directory', which is a confusing way to say 'permission denied on the parent'.

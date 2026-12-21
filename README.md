@@ -668,6 +668,57 @@ that lost half its entries. Two limits worth knowing: the invariant test in
 `require()` wiring, and delegation targets for site tools still come from
 `MCP_DELEGATION_TARGETS` like any other.
 
+### Files a tool receives
+
+A tool call carries JSON, so a file inside one is base64: a third larger, held in
+memory whole, and written by a model that may not hold the file at all. A tool
+takes a file in two calls instead, and the bytes go between them in a plain HTTP
+PUT. Name `uploads` in `register()` to get the server's slots:
+
+```python
+def register(mcp, require, forward_header, register_tool_policy, uploads=None):
+    @mcp.tool()
+    def start_scan_upload(filename: str, size: int, ctx: Context) -> dict:
+        """Prepares the upload of one PDF scan. Send the file's bytes to `url`
+        with exactly `headers`, then call add_scan with `uploadId`."""
+        p = require(ctx, 'start_scan_upload')
+        return uploads.open(p, filename=filename, size=size, content_type='application/pdf',
+                            allowed_types={'application/pdf'}, max_bytes=20 * 1024 * 1024)
+
+    @mcp.tool()
+    def add_scan(upload_id: str, ctx: Context) -> str:
+        """Files the scan sent for start_scan_upload."""
+        p = require(ctx, 'add_scan')
+        with uploads.take(p, upload_id) as scan:      # deleted when the block ends
+            ...  # scan.read(), or stream scan.path on to where it belongs
+        return 'filed ' + scan.filename
+    register_tool_policy('start_scan_upload', {'records'})
+    register_tool_policy('add_scan', {'records'})
+```
+
+`open()` answers where and how to send the file:
+
+```json
+{"uploadId": "Q2x…", "url": "https://mcp.example.internal/uploads/Q2x…", "method": "PUT",
+ "headers": {"Content-Type": "application/pdf", "Content-Length": "183204"},
+ "expiresAt": "2026-12-21T10:15:00Z"}
+```
+
+and the client sends it where its ticket is, e.g.
+`curl --negotiate -u : -T scan.pdf -H 'Content-Type: application/pdf' <url>`.
+
+The PUT passes the same Kerberos middleware as every MCP request, so the address
+is not a credential: only the principal who opened the slot may send to it or
+take from it. A slot takes one file of the declared type and exact size (and
+SHA-256, when `open()` was given one), lives 15 minutes in the server's memory,
+and its file is deleted once taken. The server never decodes what it receives;
+checking the content is the job of the service it is meant for. Limits:
+`MCP_UPLOAD_MAX_BYTES` (64 MiB, equal to nginx's `location /uploads/` cap),
+`MCP_UPLOAD_SPOOL_BYTES` (1 GiB across open slots), `MCP_UPLOAD_TTL` (900 s),
+`MCP_UPLOAD_DIR` (the unit's `CacheDirectory`); the address is
+`MCP_PUBLIC_ORIGIN`, else `https://<host in MCP_SPN>`. [SECURITY.md [U1]](SECURITY.md#u1-files-sent-to-tools)
+has the reasoning.
+
 ## Repository layout
 
 ```
@@ -678,6 +729,7 @@ server/          # the MCP server (official SDK)
   authz.py           - security-owned per-tool IPA-group policy + SSSD group lookup
   authz_editor.py    - optional, disabled-by-default browser editor for that policy
   delegation.py      - security-owned on-behalf-of forwarding policy; off by default
+  uploads.py         - files a tool receives: slots a tool opens, PUT by their owner
   requirements.txt   - server-only deps (mcp, uvicorn); the bridge stays stdlib
   requirements.lock.txt - the ==-pinned tree actually validated; install from this
   install/           # everything about getting it running, kept apart from what runs

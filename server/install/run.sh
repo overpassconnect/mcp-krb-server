@@ -1111,6 +1111,21 @@ fi
 MCP_POLICY_ADMINS="${MCP_POLICY_ADMINS:-}"
 MCP_POLICY_FILE="${MCP_POLICY_FILE:-/var/lib/mcp-server/tool-groups.json}"
 MCP_PUBLIC_ORIGIN="${MCP_PUBLIC_ORIGIN:-https://$FQDN}"
+# Rendered whether or not the editor is on: upload slot addresses (uploads.py)
+# are built from it as well.
+case "$MCP_PUBLIC_ORIGIN" in
+    https://*) ;;
+    *) die "MCP_PUBLIC_ORIGIN in $SITE_ENV is '$MCP_PUBLIC_ORIGIN'. Want an https:// origin,
+  e.g. https://$FQDN: clients send Kerberos tickets to it." ;;
+esac
+case "$MCP_PUBLIC_ORIGIN" in
+    *[!A-Za-z0-9.:/-]*) die "MCP_PUBLIC_ORIGIN in $SITE_ENV is '$MCP_PUBLIC_ORIGIN', which holds
+  characters an origin never has." ;;
+esac
+sed -i "s|^# *Environment=MCP_PUBLIC_ORIGIN=.*|Environment=MCP_PUBLIC_ORIGIN=$MCP_PUBLIC_ORIGIN|" \
+    "$RENDER/mcp-server.service"
+grep -q '^Environment=MCP_PUBLIC_ORIGIN=' "$RENDER/mcp-server.service" \
+    || die "the unit template has no '# Environment=MCP_PUBLIC_ORIGIN=' line to fill in."
 
 case "$(printf '%s' "${MCP_AUTHZ_EDITOR:-}" | tr '[:upper:]' '[:lower:]')" in
     ''|0|false|no|off) AUTHZ_EDITOR_ON=0 ;;
@@ -1150,8 +1165,6 @@ if [ "$AUTHZ_EDITOR_ON" = 1 ]; then
     sed -i "s|^# *Environment=MCP_POLICY_ADMINS=.*|Environment=MCP_POLICY_ADMINS=$MCP_POLICY_ADMINS|" \
         "$RENDER/mcp-server.service"
     sed -i "s|^# *Environment=MCP_POLICY_FILE=.*|Environment=MCP_POLICY_FILE=$MCP_POLICY_FILE|" \
-        "$RENDER/mcp-server.service"
-    sed -i "s|^# *Environment=MCP_PUBLIC_ORIGIN=.*|Environment=MCP_PUBLIC_ORIGIN=$MCP_PUBLIC_ORIGIN|" \
         "$RENDER/mcp-server.service"
     # The policy file lives here, and ProtectSystem=strict makes everything else
     # read-only. Without the state directory the editor starts, authenticates,
