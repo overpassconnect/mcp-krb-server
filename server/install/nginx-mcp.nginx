@@ -131,6 +131,26 @@ server {
     # add_header lines above must be restated inside that block, alongside the
     # existing Cache-Control. Tracked as an open item; see the report for step (c).
 
+    # Files sent to tools (server/uploads.py, README "Files a tool receives").
+    # The one place the 1 MB cap is lifted, to MCP_UPLOAD_MAX_BYTES (keep the two
+    # equal). The body streams to the server, which checks Kerberos and the slot
+    # from the headers before it reads a byte, and refuses anything but the
+    # declared size.
+    location ^~ /uploads/ {
+        client_max_body_size 64m;
+        client_body_timeout  120s;
+        limit_except PUT { deny all; }
+        proxy_pass http://unix:/run/mcp-server/mcp.sock;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+
     location / {
         limit_req  zone=mcp_auth burst=40 nodelay;
         limit_conn mcp_conn 20;

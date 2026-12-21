@@ -31,6 +31,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 import authz
 import authz_editor
 import delegation
+import uploads
 from spnego_asgi import SpnegoAuthMiddleware, SCOPE_PRINCIPAL, SCOPE_EVIDENCE
 
 SPN = os.environ.get('MCP_SPN', 'HTTP@mcp.example.internal')
@@ -56,6 +57,12 @@ SPN_PRINCIPAL = '%s/%s@%s' % (_SPN_SERVICE, _SPN_HOST,
 def _audit(event):
     sys.stderr.write(json.dumps(event) + '\n')
     sys.stderr.flush()
+
+
+# Files a tool receives (uploads.py): a tool opens a slot, the caller PUTs the
+# bytes to it through the same Kerberos middleware, and the tool takes them.
+# Nothing is written until a tool opens its first slot.
+UPLOADS = uploads.from_environment(SPN, audit=_audit)
 
 
 def require(ctx, tool):
@@ -192,12 +199,17 @@ def trigger_build(job: str, ctx: Context) -> str:
 # stubs above and before the app is built, so its tools are registered in time.
 # The file defines one function:
 #
-#     def register(mcp, require, forward_header, register_tool_policy):
+#     def register(mcp, require, forward_header, register_tool_policy, uploads=None):
 #         @mcp.tool()
 #         def my_tool(ctx: Context) -> str:
 #             p = require(ctx, 'my_tool')
 #             ...
 #         register_tool_policy('my_tool', {'some-ipa-group'})
+#
+# `uploads` is passed only to a register() that names it, so a file written
+# before it existed loads unchanged. It is the server's uploads.Uploads: a tool
+# that receives files opens a slot with uploads.open() and takes the bytes with
+# uploads.take() (README, "Files a tool receives").
 #
 # Keep that file OUTSIDE the deployed code directory. run.sh converges that
 # directory on this repo's file set, so anything left beside these modules is
@@ -230,7 +242,9 @@ def _load_site_tools():
         raise RuntimeError(
             '%s must define register(mcp, require, forward_header, '
             'register_tool_policy)' % path)
-    register(mcp, require, forward_header, authz.register_tool_policy)
+    import inspect
+    extra = {'uploads': UPLOADS} if 'uploads' in inspect.signature(register).parameters else {}
+    register(mcp, require, forward_header, authz.register_tool_policy, **extra)
     _audit({'event': 'site_tools.loaded', 'path': path})
 
 
@@ -244,6 +258,9 @@ _load_site_tools()
 _inner = mcp.streamable_http_app()
 _editor = authz_editor.build_editor(_audit)
 _root = authz_editor.Dispatch(_inner, _editor) if _editor is not None else _inner
+# PUT /uploads/<id>, behind the same middleware as everything else: a slot takes
+# bytes only from the principal who opened it.
+_root = uploads.Dispatch(_root, UPLOADS)
 # delegation=... is read from the environment, not hardcoded: with MCP_DELEGATION
 # unset the acceptor stays receive-only [C2] and no evidence credential is ever
 # requested, so this is byte-identical to the non-forwarding server.

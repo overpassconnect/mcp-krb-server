@@ -87,7 +87,12 @@ class SiteToolsLoader(unittest.TestCase):
                         self.src.index('mcp.streamable_http_app()'))
 
     def test_hands_the_policy_registrar_to_the_site_file(self):
-        self.assertIn('register(mcp, require, forward_header, authz.register_tool_policy)',
+        self.assertIn('register(mcp, require, forward_header, authz.register_tool_policy, **extra)',
+                      self.src)
+
+    def test_hands_uploads_only_to_a_register_that_names_it(self):
+        # A site file written before uploads existed keeps loading unchanged.
+        self.assertIn("extra = {'uploads': UPLOADS} if 'uploads' in inspect.signature(register).parameters else {}",
                       self.src)
 
     def test_load_is_audited(self):

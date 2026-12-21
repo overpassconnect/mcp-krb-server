@@ -54,6 +54,7 @@ accept, or apply the named compensating control). Severity reflects a
   - [[C4] No information disclosure](#c4-no-information-disclosure)
   - [[S2] Authentication ≠ authorization (per-tool, by IPA group)](#s2-authentication--authorization-per-tool-by-ipa-group)
   - [[S4-EDITOR] Optional browser editor for `TOOL_GROUPS` (DISABLED BY DEFAULT)](#s4-editor-optional-browser-editor-for-tool_groups-disabled-by-default)
+  - [[U1] Files sent to tools](#u1-files-sent-to-tools)
   - [[C6] Bound unauthenticated work](#c6-bound-unauthenticated-work)
   - [[CB1] Channel binding unenforceable behind TLS-terminating nginx](#cb1-channel-binding-unenforceable-behind-tls-terminating-nginx)
   - [[NG1] nginx hardening](#ng1-nginx-hardening)
@@ -427,6 +428,33 @@ answer the challenge with and will prompt in a loop no matter what is typed;
 run the browser where the credential is (client/README.md, "Reaching a
 Kerberos-only web page from Windows"), or drive `/admin/authz.json` with
 `curl --negotiate` and skip the browser entirely.
+
+### [U1] Files sent to tools
+Status: by design (server/uploads.py, tests/python/test_uploads.py). A tool that
+receives a file opens a slot; the caller PUTs the bytes to `/uploads/<id>`; the
+tool takes them on its next call.
+
+- **The address is not a credential.** The PUT goes through SpnegoAuthMiddleware
+  like any request, and a slot accepts bytes from, and gives them to, only the
+  principal who opened it. Another principal gets the same 404 as an unknown id,
+  so ids cannot be probed. A slot id in a log or a transcript is worth nothing.
+- **One file, as declared.** Type (exact match against the tool's allowlist, no
+  parameters), exact size (Content-Length required and equal; a longer body is
+  cut off and discarded), and SHA-256 when given. A failed send leaves nothing
+  and may be repeated until the slot expires.
+- **Bounded.** 15-minute slots held in memory, 20 open per principal, a spool
+  quota counted when a slot opens, a per-file cap the tool can only narrow. nginx
+  lifts its 1 MB body cap for `PUT /uploads/` alone, to the same per-file cap,
+  and streams the body ([C6]); the server answers 401 from the headers, before
+  reading any of it.
+- **Never interpreted here.** Bytes land in the unit's private CacheDirectory
+  (0700, files 0600, O_EXCL|O_NOFOLLOW), are never decoded, parsed or logged, and
+  are deleted when taken, when the slot expires, and at every start.
+- **Browsers.** Kerberos is ambient in a browser, so a request marked
+  `Sec-Fetch-Site` cross-site or same-site is refused, and nothing answers a
+  CORS preflight, which a cross-site PUT needs.
+- **Residual.** A tool decides what it accepts; a careless tool that forwards a
+  file unchecked is that tool's flaw. The spool shares the host's disk.
 
 ### [C6] Bound unauthenticated work
 Status: fixed. Oversized/garbage tokens rejected before crypto; nginx rate/conn
@@ -986,6 +1014,14 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   defenses (Origin/Sec-Fetch/Content-Type), method + If-Match/ETag semantics,
   schema validation + fail-safe, merge-over-defaults, and the dispatcher's
   lifespan passthrough.
+- `test_uploads.py` - files sent to tools (`server/uploads.py`) [U1]: a slot
+  bound to the principal that opened it (the same 404 for another principal and
+  an unknown id), type, exact size and hash checks with nothing kept on refusal,
+  single send and single take, expiry and the spool quota, private modes, the
+  cross-site refusal, and that the server mounts it behind the middleware with
+  nginx's cap equal to the server's. `test_uploads_sdk.py` sends a file through
+  the real server: a site tool opens a slot, the bytes go in a PUT, a second tool
+  takes them; and an unauthenticated or foreign PUT is refused.
 - `test_delegation.py` - on-behalf-of forwarding: off by default, target
   allowlist, evidence handling, and every fail-closed path. `OperatorTargetOverlay`
   covers `MCP_DELEGATION_TARGETS` parsing: malformed entries, non-FQDN and
@@ -1027,6 +1063,7 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
 | [S1] session ≠ bearer | Closed structurally, not behaviourally: the server runs `stateless_http=True`, so no `Mcp-Session-Id` is ever issued or honoured server-side and there is no session-binding behaviour to test. What is tested: `test_mcp_server`: *authenticated initialize*, *tool call sees principal* (each request independently authenticated by the ASGI middleware, the tool reading the per-request principal off the scope), *no auth → 401*, *NTLM → 401*. Client side, `test_mcp_krb_bridge`: *session and protocol headers*, *close sends DELETE with session*, *close is a no-op without session* - the bridge forwards a session id opaquely and never treats it as a credential. |
 | [S2] per-tool IPA-group authz | `test_authz`: full allow/deny matrix (in-group allows, out-of-group denies, unknown tool denied, union, extra groups ignored, fail-closed lookup). `test_mcp_server`: deny and allow paths end-to-end through the SDK. `test_tool_policy_invariant`: every tool actually *reaches* that matrix (leading `require()` with its own name, policy entry present, no phantom entries). |
 | [S4-EDITOR] optional policy editor | `test_authz_editor`: disabled-by-default gate, policy-admin allowlist (separate from the editable policy), CSRF (Origin/Sec-Fetch/Content-Type), If-Match/ETag 412/428, schema-validation + fail-safe-to-last-good, merge-over-defaults, dispatcher lifespan passthrough. |
+| [U1] files sent to tools | `test_uploads`: owner-bound slots, declared type/size/hash, nothing kept on refusal, single use, expiry, quotas, Sec-Fetch-Site, mounted behind the middleware, nginx cap equal to the server's. `test_uploads_sdk`: open, PUT and take through the real server; 401 without a ticket, 404 for another principal. |
 | [D1] on-behalf-of forwarding | `test_delegation`: off by default, target allowlist, `MCP_DELEGATION_TARGETS` overlay parsing and its refusal to redirect an in-code row, and the finding-8 control (`ForwardedTgtIsRefused`, `NarrowEvidenceCheck`) with every unresolvable case failing closed. `test_tool_policy_invariant`: literal tool names at `forward_header`, `require()` first, no target row for a non-forwarding tool. `test_mcp_krb_bridge::NeverDelegates`: our own client stays on the narrow side. |
 | [CL1] no plaintext / no delegation | client tests: *http:// refused* (to a non-local host; loopback is deliberately allowed and the token never leaves the machine), *fresh token per call*, and `NeverDelegates`: *declared init flags exclude delegation* and *the context actually built requests none*. The second is not redundant: the first would miss a flag added at the call site rather than to `_INIT_FLAGS`. This row previously claimed a delegation test that did not exist; it was written when `-Forwardable` made the property load-bearing rather than incidental. |
 | [SC1] client distribution | No test, because there is no control here to test. The client kit is unsigned by design; what protects it is HTTPS plus a CA pin, and both are properties of the transport and the operator's deployment rather than of code in this tree. [SC1] is an accepted risk, not a passing check: the finding carries the detail, rather than this row. |
