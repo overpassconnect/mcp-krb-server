@@ -47,6 +47,8 @@ import fake_gssapi  # noqa: E402
 
 REALM = ".example.internal"
 HOST = "app.example.internal"
+# The longest name DNS allows: 253 characters.
+LONGEST = ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61))
 
 
 def load_bridge():
@@ -1127,6 +1129,12 @@ def der_of(crt):
     return ssl.PEM_cert_to_DER_cert(pathlib.Path(crt).read_text(encoding="ascii").strip())
 
 
+# The names of the relay's two authorities as they stand in a certificate, each
+# whole: the byte in front of a name is its length, 35 and 38 characters.
+ROOT_NAME = rb"[\x0c\x13]\x23mcp-krb browser relay root [0-9a-f]{8}"
+SIGNING_NAME = rb"[\x0c\x13]\x26mcp-krb browser relay signing [0-9a-f]{8}"
+
+
 @NEEDS_OPENSSL
 class TheCertificates(unittest.TestCase):
     """`browser_init` and `_RelayIdentity`: what the relay shows a browser."""
@@ -1249,6 +1257,25 @@ class TheCertificates(unittest.TestCase):
                 with self.assertRaises(self.mod.RelayIdentityError):
                     self.init(realm=realm)
                 self.assertFalse(os.path.exists(os.path.join(self.dir, "root.crt")))
+
+    def test_a_realm_with_a_long_name_gets_them_like_any_other(self):
+        # A certificate's own name holds 64 characters at most, and a domain may
+        # be as long as a DNS name gets. So the domain is in neither authority's
+        # name: it is in their name limit, which has room for it.
+        for domain in ("network.example.internal", "a" * 55 + ".internal", LONGEST):
+            with self.subTest(characters=len(domain)):
+                told = self.init(realm="." + domain)
+                self.assertEqual((True, domain), (told["made"], told["realm"]))
+                root = der_of(told["root"])
+                signing = der_of(os.path.join(self.dir, "ca.crt"))
+                # The top certificate is its own issuer, so its name is in it
+                # twice and once in the certificate below, beside that one's own.
+                self.assertEqual(2, len(re.findall(ROOT_NAME, root)))
+                self.assertEqual(1, len(re.findall(ROOT_NAME, signing)))
+                self.assertEqual(1, len(re.findall(SIGNING_NAME, signing)))
+                for crt in (root, signing):
+                    self.assertEqual(1, crt.count(domain.encode("ascii")),
+                                     "the domain is in the name limit and nowhere else")
 
     def test_the_browsers_certificate_is_stored_as_one_certificate(self):
         pem, crt, _key = self.client()

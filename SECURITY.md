@@ -636,13 +636,15 @@ the realm's domain.
 
 `setup.ps1` does not take those limits on the word of the script that made the
 certificate. Before Windows is asked to trust it, the installer reads the
-certificate and refuses it unless it is exactly that shape: the relay's name
-for this domain, self-issued, an authority with one level below it, a key that
-may sign certificates and nothing else, server authentication only, the name
-constraint byte for byte, two years at most, an elliptic-curve key on P-256
-signed with SHA-256. It then prints the thumbprint, and Windows puts its own
-question to the person, which is their consent. A test holds the bridge to the
-same bytes the installer demands.
+certificate and refuses it unless it is exactly that shape: the relay's name,
+self-issued, an authority with one level below it, a key that may sign
+certificates and nothing else, server authentication only, the name constraint
+for this domain byte for byte, two years at most, an elliptic-curve key on
+P-256 signed with SHA-256. The domain is written in the constraint alone: a
+certificate's name holds 64 characters, and a domain can be longer. The
+installer then prints the thumbprint, and Windows puts its own question to the
+person, which is their consent. Tests hold the bridge to the same bytes the
+installer demands, for a short domain and for the longest a DNS name can be.
 
 **The Windows half is per account, and fails closed.** Nothing is written for
 the machine. What has to hold is only read first (an elevated PowerShell that
@@ -1132,8 +1134,9 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   case by case, the `Negotiate` challenge kept from the browser, pass-through
   without a ticket for a host with an untrusted certificate, websockets, and
   the certificates themselves (made by the real `openssl` command: the limit
-  to realm names, the signing key closed to other accounts, renewal). The
-  parts that need `openssl` are skipped where there is none.
+  to realm names, a domain of any length up to the longest a DNS name can be,
+  the signing key closed to other accounts, renewal). The parts that need
+  `openssl` are skipped where there is none.
 - `test_install_browser_relay.py` - the real `client/install-browser-relay.sh`
   and the real bridge against a throwaway home and a fake `systemctl`: values
   checked before anything is written, the unit and the certificates a set-up
@@ -1151,7 +1154,8 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   policies of each browser and the ones left alone, and the question put to the
   relay. `BrowserRelayInstall.Tests.ps1` runs the step itself with the machine
   answered for: what has to hold before anything changes, the order of the
-  changes, and what is taken away again after each kind of failure.
+  changes, what is taken away again after each kind of failure, and what the
+  run's last paragraph says after one.
   `Uninstall.Tests.ps1` covers removal by name, with and without a manifest.
   No test writes the real stores, the real policies or a scheduled task. [BR1]
 - `test_spnego_asgi.py` - the ASGI middleware (`server/spnego_asgi.py`) that puts

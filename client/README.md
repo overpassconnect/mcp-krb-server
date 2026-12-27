@@ -852,7 +852,7 @@ the script:
 | WSL, `~/.config/mcp-krb/browser-relay/` | the relay's certificates, and the key that signs one certificate per realm host | answering the browsers |
 | WSL, `~/.config/systemd/user/` | `mcp-krb-browser-relay.service` | runs the relay as you, where the ticket is |
 | `Cert:\CurrentUser\My` | a client certificate, `mcp-krb browser relay client <id>`, whose key cannot be exported | the relay serves the browser that shows it, and refuses every other caller on the PC |
-| `Cert:\CurrentUser\Root` | the relay's top certificate, `mcp-krb browser relay root <id> (<domain>)` | the browsers accept the relay's answers for names under the domain |
+| `Cert:\CurrentUser\Root` | the relay's top certificate, `mcp-krb browser relay root <id>` | the browsers accept the relay's answers for names under the domain |
 | Task Scheduler | `mcp-krb browser relay (<you>)` | keeps WSL running while you are logged on; the relay stops when WSL does |
 | `HKCU\Software\Policies` | for each browser, the proxy rule; for the Chromium family also which certificate to show the relay | points the browsers at the relay |
 

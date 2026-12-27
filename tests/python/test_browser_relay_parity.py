@@ -20,6 +20,7 @@ certificates.
 """
 import base64
 import datetime
+import hashlib
 import os
 import pathlib
 import re
@@ -28,7 +29,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_browser_relay import NEEDS_OPENSSL, OPENSSL, der_of, load_bridge
+from test_browser_relay import LONGEST, NEEDS_OPENSSL, OPENSSL, ROOT_NAME, der_of, load_bridge
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SETUP = (ROOT / "client" / "setup.ps1").read_text(encoding="utf-8")
@@ -46,6 +47,26 @@ NAME_LIMIT = bytes.fromhex(
     "3048A014301282106578616D706C652E696E7465726E616C"
     "A130300A87080000000000000000"
     "302287200000000000000000000000000000000000000000000000000000000000000000")
+# The same limit for the longest domain a DNS name can be, as the SHA-256 of
+# those bytes: 318 of them, with every length inside written in a longer form
+# than above. BrowserRelay.Tests.ps1 holds setup.ps1 to the same hash.
+LONGEST_NAME_LIMIT_SHA256 = "97252aedd04bdd3faf4c5d29429e42aca9b7a41bea01f11732ae54855722447e"
+
+
+def name_limit_of(der):
+    """The value of a certificate's name limit, which has to be there once and
+    marked critical: the bytes inside the extension's octet string."""
+    head = bytes.fromhex("0603551D1E0101FF04")
+    if der.count(head) != 1:
+        raise AssertionError("the certificate has no critical name limit, or more than one")
+    at = der.index(head) + len(head)
+    length = der[at]
+    at += 1
+    if length & 0x80:
+        octets = length & 0x7F
+        length = int.from_bytes(der[at:at + octets], "big")
+        at += octets
+    return der[at:at + length]
 
 
 def functions(text):
@@ -126,9 +147,13 @@ class TestTheFilesUseTheSameNames(unittest.TestCase):
         self.assertTrue(whole.startswith(base64.b64encode(mark)))
 
     def test_the_bridge_names_its_top_certificate_as_setup_looks_for_it(self):
-        self.assertIn("'%s %%s (%%s)' %% (tag, domain)" % names()["RootCn"], BRIDGE)
+        self.assertIn("'%s %%s' %% tag" % names()["RootCn"], BRIDGE)
         self.assertIn("tag = os.urandom(4).hex()", BRIDGE)
-        self.assertIn("' [0-9a-f]{8} \\(' + [regex]::Escape($d) + '\\)$'", SETUP_FN["Test-RelayRoot"])
+        # The name ends with the eight characters: no domain follows them, which
+        # a name has no room for. Both functions that go by the name agree.
+        for function in ("Test-RelayRoot", "Get-RelayRoots"):
+            with self.subTest(function=function):
+                self.assertIn("[regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8}$'", SETUP_FN[function])
 
     def test_the_bridge_tells_a_browser_which_certificate_to_pick_by_the_name_setup_gives_it(self):
         self.assertIn('"%s"' % names()["ClientCn"], BRIDGE)
@@ -187,6 +212,11 @@ class TestTheFilesUseTheSameNames(unittest.TestCase):
         m = re.search(r"\$der \| Should -Be \(((?:\s*'[0-9A-F]+'\s*\+?)+)\)", PESTER)
         self.assertTrue(m, "the name limit is no longer asserted in BrowserRelay.Tests.ps1")
         self.assertEqual(NAME_LIMIT, bytes.fromhex("".join(re.findall(r"'([0-9A-F]+)'", m.group(1)))))
+        # ... and for the longest domain, written there as it is built here.
+        self.assertEqual(LONGEST, ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61)))
+        self.assertIn("$longest = ('a' * 63), ('b' * 63), ('c' * 63), ('d' * 61) -join '.'", PESTER)
+        self.assertIn("Get-RelaySha256 (Get-RelayNameLimitDer $longest) | Should -Be '%s'"
+                      % LONGEST_NAME_LIMIT_SHA256, PESTER)
 
 
 @NEEDS_OPENSSL
@@ -218,6 +248,22 @@ class TestTheBridgeMakesTheCertificateSetupAccepts(unittest.TestCase):
         self.assertEqual(1, self.root.count(extension))
         self.assertEqual(1, self.root.count(bytes.fromhex("0603551D1E")))
         self.assertEqual(1, self.signing.count(extension), "the certificate below it has to carry the same limit")
+        self.assertEqual(NAME_LIMIT, name_limit_of(self.root))
+
+    def test_the_name_limit_of_the_longest_domain_is_the_one_setup_builds(self):
+        # setup.ps1 writes the lengths inside the limit itself, and a long
+        # domain takes it through forms of them that a short one never reaches.
+        where = os.path.join(self.tmp, "longest")
+        self.mod.log = lambda *a: None
+        try:
+            told = self.mod.browser_init(where, "." + LONGEST)
+        finally:
+            self.mod.log = self.real_log
+        for crt in (told["root"], os.path.join(where, "ca.crt")):
+            with self.subTest(certificate=os.path.basename(crt)):
+                limit = name_limit_of(der_of(crt))
+                self.assertEqual(1, limit.count(LONGEST.encode("ascii")))
+                self.assertEqual(LONGEST_NAME_LIMIT_SHA256, hashlib.sha256(limit).hexdigest())
 
     def test_it_is_an_authority_with_one_authority_below_it(self):
         # OID 2.5.29.19, critical, CA TRUE, path length 1. The one below has 0.
@@ -252,9 +298,10 @@ class TestTheBridgeMakesTheCertificateSetupAccepts(unittest.TestCase):
         self.assertEqual(2, self.signing.count(bytes.fromhex("300A06082A8648CE3D040302")))
 
     def test_it_is_named_as_setup_looks_for_it(self):
-        self.assertRegex(self.root, rb"mcp-krb browser relay root [0-9a-f]{8} \(example\.internal\)")
-        # Subject and issuer are the same name, so the name is in it twice.
-        self.assertEqual(2, len(re.findall(rb"mcp-krb browser relay root [0-9a-f]{8} \(example\.internal\)", self.root)))
+        # The name whole, by its length. Subject and issuer are the same name,
+        # so it is in the certificate twice.
+        self.assertTrue(ROOT_NAME.endswith(names()["RootCn"].encode("ascii") + b" [0-9a-f]{8}"))
+        self.assertEqual(2, len(re.findall(ROOT_NAME, self.root)))
 
     def test_it_is_valid_for_two_years_at_most(self):
         said = subprocess.run([OPENSSL, "x509", "-in", self.told["root"], "-noout", "-startdate", "-enddate"],

@@ -1435,8 +1435,11 @@ def _make_authority(directory, domain):
         def at(name):
             return os.path.join(work, name)
 
-        for name, cn in (('root.cnf', 'mcp-krb browser relay root %s (%s)' % (tag, domain)),
-                         ('ca.cnf', 'mcp-krb browser relay signing %s (%s)' % (tag, domain)),
+        # The realm is in neither name. A name holds 64 characters at most and
+        # a domain can be far longer, and what limits these certificates to the
+        # realm is their name limit below, whatever they are called.
+        for name, cn in (('root.cnf', 'mcp-krb browser relay root %s' % tag),
+                         ('ca.cnf', 'mcp-krb browser relay signing %s' % tag),
                          ('site.cnf', 'mcp-krb browser relay')):
             _write_file(at(name), _REQ_CONFIG % cn)
         with open(at('root.cnf'), 'a', encoding='ascii') as fh:

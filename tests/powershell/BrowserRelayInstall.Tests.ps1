@@ -96,7 +96,11 @@ BeforeAll {
         $world.Trusted += $Certificate.Thumbprint
         $true
     }
-    function Get-RelayRoots { param([string]$Domain = '', [string]$Except = '') @($world.StaleRoots) }
+    function Get-RelayRoots {
+        param([byte[]]$NameLimit = $null, [string]$Except = '')
+        $world.RootsAsked = @{ NameLimit = $NameLimit; Except = $Except }
+        @($world.StaleRoots)
+    }
     function Test-BrowserRelay {
         param([int]$Port, [string]$HostName, $Certificate)
         $which = if ($Certificate) { 'WithCert' } else { 'WithoutCert' }
@@ -152,7 +156,7 @@ BeforeAll {
         param([string]$Domain = 'example.internal', [string]$Tag = '0a1b2c3d')
         $key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
         $req = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
-            "CN=mcp-krb browser relay root $Tag ($Domain), O=mcp-krb browser relay", $key,
+            "CN=mcp-krb browser relay root $Tag, O=mcp-krb browser relay", $key,
             [Security.Cryptography.HashAlgorithmName]::SHA256)
         $req.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $true, 1, $true))
         $req.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
@@ -189,7 +193,7 @@ BeforeAll {
             TakenPorts = @(); Ports = @(21001, 21002, 21003, 21004); DownPorts = @(); SetUpSays = $null
             KeepCert = $null; Certs = @(); NewCert = $client
             Root = $root; Init = (New-Init -Root $root -Client $client)
-            Trusted = @(); AnswerNo = $false; StaleRoots = @(); KeepStale = $false
+            Trusted = @(); AnswerNo = $false; StaleRoots = @(); RootsAsked = $null; KeepStale = $false
             WithCert = @('served'); WithCertAsked = 0; WithoutCert = @('refused'); WithoutCertAsked = 0
             PoliciesFail = $false; UndoFails = $false
         }
@@ -384,6 +388,14 @@ Describe 'the relay step when all is well' {
         $removed | Should -BeGreaterThan $trusted
     }
 
+    It 'looks for earlier top certificates of this domain alone, and not for the one in use' {
+        # The name of such a certificate does not say its domain, so the driver
+        # asks for those that carry this domain's name limit.
+        @(Install-BrowserRelay -Domain 'Example.Internal' -Distro 'Ubuntu')[-1].State | Should -Be 'on'
+        [BitConverter]::ToString($world.RootsAsked.NameLimit) | Should -Be ([BitConverter]::ToString((Get-RelayNameLimitDer 'example.internal')))
+        $world.RootsAsked.Except | Should -Be $world.Root.Thumbprint
+    }
+
     It 'goes on when Windows keeps an earlier top certificate, and says so' {
         $world.StaleRoots = @(New-TestRoot -Tag '99999999')
         $world.KeepStale = $true
@@ -532,5 +544,57 @@ Describe 'the relay step when something fails after the first change' {
         $world.UndoFails = $true
         { Install-BrowserRelay -Domain 'example.internal' -Distro 'Ubuntu' } | Should -Throw '*did not recognise this account*'
         (@($world.Did)[-2..-1] -join ' | ') | Should -Be 'WSL (Ubuntu) told to stop the relay | task removed'
+    }
+}
+
+Describe 'what the run says about browsers at its end' {
+    BeforeAll {
+        # The last statement of setup.ps1, lifted like the functions: the
+        # paragraph that goes by how the relay step ended. It is the last thing
+        # on the screen, and the step's own warning is well above it by then.
+        $closing = @($ast.FindAll({
+            param($n)
+            $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$relayOn'
+        }, $false))
+        if ($closing.Count -ne 1) { throw 'setup.ps1 does not end with one paragraph about browsers' }
+        # The paragraph as one text, for a run whose relay step ended this way.
+        function Get-Closing {
+            param([bool]$On = $false, [bool]$Failed = $false, [bool]$Firefox = $false)
+            $world.Said.Clear()
+            $relayOn = $On; $relayFailed = $Failed; $ffInWsl = $Firefox; $Domain = 'example.internal'
+            . ([scriptblock]::Create($closing[0].Extent.Text))
+            $world.Said -join ' '
+        }
+    }
+    BeforeEach {
+        $world = New-World
+    }
+
+    It 'says that the relay was not set up when its step failed, and where the reason is' {
+        Get-Closing -Failed $true | Should -Be ('Browsers: the browser relay was NOT set up in this run. The reason is in the [warn ] lines above. ' +
+            'Until a run sets it up, no Windows browser signs in to Kerberos pages.')
+    }
+
+    It 'says so too where Firefox is installed inside WSL, and that this one still signs in' {
+        $said = Get-Closing -Failed $true -Firefox $true
+        $said | Should -Match '^Browsers: the browser relay was NOT set up in this run\.'
+        $said | Should -Match 'no Windows browser signs in to Kerberos pages\. "Firefox \(WSL\)" in the Start menu signs in to Kerberos pages\.$'
+    }
+
+    It 'speaks of no failure when the relay is on, and when it was skipped or could not be had' {
+        $on = Get-Closing -On $true
+        $on | Should -Match '^Browsers: close and open each browser once\.'
+        $on | Should -Match 'https pages under example\.internal'
+        $on | Should -Not -Match 'NOT set up'
+        Get-Closing -Firefox $true | Should -Match '^Browsers: "Firefox \(WSL\)" in the Start menu signs in to Kerberos pages\. A Windows browser holds no ticket and cannot\.$'
+        Get-Closing | Should -Match '^Browsers: none on this PC signs in to Kerberos-only pages'
+    }
+
+    It 'is told of a failure where the step''s own warning is printed, and nowhere else' {
+        $told = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.TryStatementAst] }, $false) |
+                  Where-Object { $_.CatchClauses.Count -eq 1 -and $_.CatchClauses[0].Body.Extent.Text -match 'Warn "browser relay: NOT set up: ' })
+        $told.Count | Should -Be 1
+        $told[0].CatchClauses[0].Body.Extent.Text | Should -Match '\$relayFailed = \$true'
+        [regex]::Matches((Get-Content -Raw $setup), '\$relayFailed = \$true').Count | Should -Be 1
     }
 }

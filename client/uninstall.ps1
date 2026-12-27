@@ -178,14 +178,16 @@ function Remove-RelayCertificate {
     if (Test-Path -LiteralPath $path) { throw "Windows kept the certificate in $Store." }
 }
 function Get-RelayRoots {
-    param([string]$Domain = '',
+    param([byte[]]$NameLimit = $null,
           [string]$Except = '',
           [string]$Store = 'Cert:\CurrentUser\Root')
-    $for = if ($Domain) { [regex]::Escape($Domain.ToLower()) } else { '[a-z0-9.-]+' }
-    $named = '^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8} \(' + $for + '\)$'
+    $named = '^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8}$'
+    $limit = if ($null -ne $NameLimit -and $NameLimit.Length -gt 0) { [BitConverter]::ToString($NameLimit) } else { '' }
     @(Get-ChildItem -LiteralPath $Store | Where-Object {
+        $carried = $_.Extensions['2.5.29.30']
         $_.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -match $named -and
-        $_.Thumbprint -ne $Except })
+        $_.Thumbprint -ne $Except -and
+        (-not $limit -or ($carried -and [BitConverter]::ToString($carried.RawData) -eq $limit)) })
 }
 function Get-RelayTaskName {
     (Get-RelayNames).Task + ' (' + ($env:USERNAME -replace '[^A-Za-z0-9._ -]', '_') + ')'

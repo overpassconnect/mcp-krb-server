@@ -37,7 +37,7 @@ BeforeAll {
             Key = 'p256'; Hash = 'SHA256'
         }
         foreach ($k in $With.Keys) { $o[$k] = $With[$k] }
-        if (-not $o.Name) { $o.Name = "mcp-krb browser relay root 0a1b2c3d ($($o.Domain))" }
+        if (-not $o.Name) { $o.Name = 'mcp-krb browser relay root 0a1b2c3d' }
         if ($null -eq $o.NameLimit) { $o.NameLimit = Get-RelayNameLimitDer $o.Domain }
         $subject = "CN=$($o.Name), O=mcp-krb browser relay"
         $hash = [Security.Cryptography.HashAlgorithmName]::new([string]$o.Hash)
@@ -192,21 +192,33 @@ Describe 'the check of the relay''s top certificate' {
         [Text.Encoding]::ASCII.GetString($der).Contains($domain) | Should -BeTrue
     }
 
+    It 'builds the name limit of the longest domain byte for byte as OpenSSL writes it' {
+        # 253 characters, the longest a DNS name can be, where every length
+        # inside the extension is written in a longer form than for
+        # example.internal. The hash is of the extension in a certificate the
+        # bridge made for this domain: test_browser_relay_parity.py holds the
+        # bridge to the same one.
+        $longest = ('a' * 63), ('b' * 63), ('c' * 63), ('d' * 61) -join '.'
+        $longest.Length | Should -Be 253
+        Get-RelaySha256 (Get-RelayNameLimitDer $longest) | Should -Be '97252aedd04bdd3faf4c5d29429e42aca9b7a41bea01f11732ae54855722447e'
+        Get-Wrong (New-TestRoot @{ Domain = $longest }) $longest | Should -Be ''
+    }
+
     It 'has nothing against a certificate with the relay''s shape' {
         Get-Wrong (New-TestRoot) | Should -Be ''
         Get-Wrong (New-TestRoot) 'EXAMPLE.Internal' | Should -Be ''
     }
 
-    It 'refuses one made for another domain, by its name and by its limit' {
-        $wrong = Get-Wrong (New-TestRoot) 'other.internal'
-        $wrong | Should -Match 'not the relay''s name for other\.internal'
-        $wrong | Should -Match 'not limited to names under other\.internal'
+    It 'refuses one made for another domain, by its limit: its name says no domain' {
+        Get-Wrong (New-TestRoot) 'other.internal' | Should -Be 'it is not limited to names under other.internal'
     }
 
     It 'refuses a name that is not exactly the relay''s' {
-        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root (example.internal)' }) | Should -Match 'not the relay''s name'
-        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root 0a1b2c3d (example.internal) too' }) | Should -Match 'not the relay''s name'
-        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay signing 0a1b2c3d (example.internal)' }) | Should -Match 'not the relay''s name'
+        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root' }) | Should -Match 'not the relay''s name'
+        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root 0a1b2c3' }) | Should -Match 'not the relay''s name'
+        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root 0a1b2c3d too' }) | Should -Match 'not the relay''s name'
+        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay root 0a1b2c3d (example.internal)' }) | Should -Match 'not the relay''s name'
+        Get-Wrong (New-TestRoot @{ Name = 'mcp-krb browser relay signing 0a1b2c3d' }) | Should -Match 'not the relay''s name'
     }
 
     It 'refuses one that another certificate issued' {
@@ -584,19 +596,28 @@ Describe 'the certificate stores of the account' {
         @(Get-ChildItem -LiteralPath $store).Count | Should -Be 1
     }
 
-    It 'tell the relay''s top certificates by their name, for one domain or for all' {
+    It 'tell the relay''s top certificates by their name, and those of one domain by their name limit' {
         $inUse = New-TestRoot
-        $earlier = New-TestRoot @{ Name = 'mcp-krb browser relay root 99999999 (example.internal)' }
-        $elsewhere = New-TestRoot @{ Domain = 'other.internal' }
+        $earlier = New-TestRoot @{ Name = 'mcp-krb browser relay root 99999999' }
+        $elsewhere = New-TestRoot @{ Domain = 'other.internal'; Name = 'mcp-krb browser relay root 11112222' }
         $realm = New-TestCert 'CN=Some Realm CA'
-        $lookalike = New-TestCert 'CN=mcp-krb browser relay root 0a1b2c3d (example.internal) x'
+        $lookalike = New-TestCert 'CN=mcp-krb browser relay root 0a1b2c3d x'
         foreach ($c in $inUse, $earlier, $elsewhere, $realm, $lookalike) { Add-ToTestStore -Store $store -Certificate $c }
-        $stale = @(Get-RelayRoots -Domain 'Example.Internal' -Except $inUse.Thumbprint -Store $store)
+        $here = Get-RelayNameLimitDer 'Example.Internal'
+        $stale = @(Get-RelayRoots -NameLimit $here -Except $inUse.Thumbprint -Store $store)
         $stale.Count | Should -Be 1
         $stale[0].Thumbprint | Should -Be $earlier.Thumbprint
-        @(Get-RelayRoots -Domain 'example.internal' -Store $store).Count | Should -Be 2
+        @(Get-RelayRoots -NameLimit $here -Store $store).Count | Should -Be 2
         @(Get-RelayRoots -Store $store).Count | Should -Be 3
-        @(Get-RelayRoots -Domain 'third.internal' -Store $store).Count | Should -Be 0
+        @(Get-RelayRoots -Except $inUse.Thumbprint -Store $store).Count | Should -Be 2
+        @(Get-RelayRoots -NameLimit (Get-RelayNameLimitDer 'third.internal') -Store $store).Count | Should -Be 0
+    }
+
+    It 'do not take a certificate with the relay''s name and no name limit for one of a domain' {
+        $bare = New-TestRoot @{ NameLimit = [byte[]]@() }
+        Add-ToTestStore -Store $store -Certificate $bare
+        @(Get-RelayRoots -NameLimit (Get-RelayNameLimitDer 'example.internal') -Store $store).Count | Should -Be 0
+        @(Get-RelayRoots -Store $store).Count | Should -Be 1
     }
 
     It 'lose one certificate by its thumbprint, and it is no error when it is not there' {

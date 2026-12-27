@@ -188,6 +188,19 @@ class TheRelayIsSetUpWhereTheTicketIs(unittest.TestCase):
         self.assertEqual("example.internal", self.told(done)["realm"])
         self.assertIn("--allow-host-suffix .example.internal", self.unit.read_text())
 
+    def test_a_domain_with_a_long_name_is_set_up_like_any_other(self):
+        # No certificate carries the domain in its own name, which could hold 64
+        # characters and no more. The second domain is the longest DNS allows.
+        for domain in ("network.example.internal",
+                       ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61))):
+            with self.subTest(characters=len(domain)):
+                done = self.set_up(domain=domain)
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                told = self.told(done)
+                self.assertEqual((domain, True), (told["realm"], told["made"]))
+                self.assertEqual("UNIT=active", done.stdout.splitlines()[-1])
+                self.assertIn("--allow-host-suffix .%s\n" % domain, self.unit.read_text())
+
     # -- when it does not come up ------------------------------------------------
 
     def test_a_relay_that_does_not_stay_up_is_reported_and_not_called_running(self):

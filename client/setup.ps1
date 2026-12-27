@@ -1781,8 +1781,8 @@ function Test-RelayRoot {
     $d = $Domain.ToLower()
     $wrong = @()
     $cn = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-    if ($cn -notmatch ('^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8} \(' + [regex]::Escape($d) + '\)$')) {
-        $wrong += "it is named '$cn', which is not the relay's name for $d"
+    if ($cn -notmatch ('^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8}$')) {
+        $wrong += "it is named '$cn', which is not the relay's name"
     }
     if ([BitConverter]::ToString($Certificate.SubjectName.RawData) -ne [BitConverter]::ToString($Certificate.IssuerName.RawData)) {
         $wrong += 'it was issued by another certificate'
@@ -1855,20 +1855,23 @@ function Test-RelayRootTrusted {
 }
 
 # This kit's top certificates among this account's trusted roots, known by
-# their name: those for one domain or, with no domain given, all of them, but
-# for the one in -Except. The key of such a certificate was never kept, and the
-# key below it is replaced whenever the certificate is, so an earlier one
-# vouches for nothing any more and is removed to keep the store to what is in
-# use.
+# their name, but for the one in -Except. The name does not say the domain, so
+# those of one domain are told by the name limit they carry: -NameLimit takes
+# it as Get-RelayNameLimitDer builds it, and without it all of them are
+# returned. The key of such a certificate was never kept, and the key below it
+# is replaced whenever the certificate is, so an earlier one vouches for
+# nothing any more and is removed to keep the store to what is in use.
 function Get-RelayRoots {
-    param([string]$Domain = '',
+    param([byte[]]$NameLimit = $null,
           [string]$Except = '',
           [string]$Store = 'Cert:\CurrentUser\Root')
-    $for = if ($Domain) { [regex]::Escape($Domain.ToLower()) } else { '[a-z0-9.-]+' }
-    $named = '^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8} \(' + $for + '\)$'
+    $named = '^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8}$'
+    $limit = if ($null -ne $NameLimit -and $NameLimit.Length -gt 0) { [BitConverter]::ToString($NameLimit) } else { '' }
     @(Get-ChildItem -LiteralPath $Store | Where-Object {
+        $carried = $_.Extensions['2.5.29.30']
         $_.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -match $named -and
-        $_.Thumbprint -ne $Except })
+        $_.Thumbprint -ne $Except -and
+        (-not $limit -or ($carried -and [BitConverter]::ToString($carried.RawData) -eq $limit)) })
 }
 
 # Whether this run has a desktop for Windows to put its question on: a person's
@@ -2260,7 +2263,7 @@ function Install-BrowserRelay {
         catch {
             throw "Windows did not add its certificate to this account's trusted roots: the question was answered No, or this session cannot show it ($($_.Exception.Message))"
         }
-        foreach ($stale in @(Get-RelayRoots -Domain $d -Except $root.Thumbprint)) {
+        foreach ($stale in @(Get-RelayRoots -NameLimit (Get-RelayNameLimitDer $d) -Except $root.Thumbprint)) {
             try {
                 Remove-RelayCertificate -Thumbprint $stale.Thumbprint -Store 'Cert:\CurrentUser\Root'
                 Say "browser relay: removed its earlier certificate ($($stale.Thumbprint)) from this account's trusted roots"
@@ -2309,6 +2312,7 @@ function Install-BrowserRelay {
 }
 
 $relayOn = $false
+$relayFailed = $false
 if ($SkipBrowserRelay) {
     Say 'browser relay: skipped (-SkipBrowserRelay). A relay that an earlier run set up is left as it is.'
 } else {
@@ -2342,6 +2346,7 @@ if ($SkipBrowserRelay) {
             }
         }
     } catch {
+        $relayFailed = $true
         $Manifest.browser_relay = $null
         Warn "browser relay: NOT set up: $($_.Exception.Message)."
         Warn '  No browser is pointed at it, and its unit and the keep-alive task are gone again. Still in place for'
@@ -2385,6 +2390,13 @@ if ($relayOn) {
     Say 'asks once per site which certificate to show: pick the one named "mcp-krb browser relay'
     Say 'client" and leave "Remember this decision" ticked.'
     Say 'uninstall.ps1 -BrowserRelayOnly -Yes takes the relay away again and leaves the rest.'
+} elseif ($relayFailed) {
+    # The warning stands above "Done." and the lines after it, where it is
+    # easily missed, so the run does not end on a sentence that reads as if
+    # all went well.
+    Say 'Browsers: the browser relay was NOT set up in this run. The reason is in the [warn ] lines above.'
+    Say 'Until a run sets it up, no Windows browser signs in to Kerberos pages.'
+    if ($ffInWsl) { Say '"Firefox (WSL)" in the Start menu signs in to Kerberos pages.' }
 } elseif ($ffInWsl) {
     Say 'Browsers: "Firefox (WSL)" in the Start menu signs in to Kerberos pages. A Windows browser'
     Say 'holds no ticket and cannot.'

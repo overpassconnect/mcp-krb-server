@@ -145,8 +145,8 @@ BeforeAll {
             Clients   = $clients
             Copies    = $copies
             Task      = 'mcp-krb browser relay test ' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-            Root      = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 0a1b2c3d (example.internal)'
-            OtherRoot = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 11112222 (other.internal)'
+            Root      = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 0a1b2c3d'
+            OtherRoot = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 11112222'
             RealmCa   = Add-TestCert -Store $roots -Subject 'Some Realm CA'
             Client    = Add-TestCert -Store $clients -Subject 'mcp-krb browser relay client 0a1b2c3d'
             LookAlike = Add-TestCert -Store $clients -Subject 'mcp-krb browser relay client 0a1b2c3d, O=somebody else'
