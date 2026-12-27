@@ -39,9 +39,12 @@ else
             exit 0
         }
         \$r = Invoke-Pester -Path '$psdir' -PassThru -Output Detailed
+        # Pester counts a file that does not load, and a BeforeAll or AfterAll
+        # that throws, apart from the failed tests, so all three are asked.
         # TotalCount 0 would mean the test files were not even found, which
         # must fail rather than read as a pass.
-        if (\$r.FailedCount -gt 0 -or \$r.TotalCount -eq 0) { exit 1 }
+        \$failed = \$r.FailedCount + \$r.FailedBlocksCount + \$r.FailedContainersCount
+        if (\$failed -gt 0 -or \$r.TotalCount -eq 0) { exit 1 }
         exit 0
     " || { echo "POWERSHELL TESTS FAILED"; exit 1; }
 fi

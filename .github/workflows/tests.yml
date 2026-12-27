@@ -48,4 +48,7 @@ jobs:
         shell: powershell
         run: |
           $r = Invoke-Pester -Path tests/powershell -PassThru -Output Detailed
-          if ($r.FailedCount -gt 0 -or $r.TotalCount -eq 0) { exit 1 }
+          # Pester counts a file that does not load, and a BeforeAll or AfterAll
+          # that throws, apart from the failed tests, so all three are asked.
+          $failed = $r.FailedCount + $r.FailedBlocksCount + $r.FailedContainersCount
+          if ($failed -gt 0 -or $r.TotalCount -eq 0) { exit 1 }

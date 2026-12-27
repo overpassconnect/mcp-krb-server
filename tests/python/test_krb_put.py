@@ -183,6 +183,14 @@ class SenderTest(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "kit", "posts"))
         return os.path.join(self.tmp, "kit")
 
+    def symlink(self, target, link):
+        """Windows lets only a privileged account make one, so a test that
+        needs a symlink is skipped where it cannot have it."""
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+
     def send(self, source, url=URL, replace=False):
         return self.mod.put_tree(self.mod._put_plan(source), url, replace=replace)
 
@@ -337,7 +345,7 @@ class Refusals(SenderTest):
     def test_a_symlink_inside_the_folder_stops_it_before_anything_is_sent(self):
         kit = self.folder()
         outside = self.write("secret.txt", b"not for sending")
-        os.symlink(outside, os.path.join(kit, "link.txt"))
+        self.symlink(outside, os.path.join(kit, "link.txt"))
         with self.assertRaises(self.mod.FetchRefused) as caught:
             self.send(kit)
         self.assertIn("is a symlink", str(caught.exception))
@@ -345,16 +353,17 @@ class Refusals(SenderTest):
 
     def test_a_symlinked_folder_is_not_walked_into(self):
         kit = self.folder()
-        os.symlink(self.tmp, os.path.join(kit, "loop"))
+        self.symlink(self.tmp, os.path.join(kit, "loop"))
         with self.assertRaises(self.mod.FetchRefused):
             self.send(kit)
 
     def test_the_source_itself_may_not_be_a_symlink(self):
         link = os.path.join(self.tmp, "link")
-        os.symlink(self.write("a.txt"), link)
+        self.symlink(self.write("a.txt"), link)
         with self.assertRaises(self.mod.FetchRefused):
             self.send(link)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes unavailable")
     def test_a_pipe_is_not_a_file(self):
         kit = self.folder()
         os.mkfifo(os.path.join(kit, "pipe"))
