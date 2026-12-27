@@ -35,6 +35,8 @@ Behavior notes:
 import argparse
 import atexit
 import base64
+import collections
+import errno
 import hmac
 import json
 import os
@@ -845,13 +847,164 @@ def _serve(path, handler):
         cleanup()
 
 
+_GIVE_WAY = 2               # seconds a new caller waits for a place when all are taken
+_GIVE_WAY_AFTER = 0.25      # seconds a caller has for what it is waited for before it can be ended
+_GIVE_WAY_SAID = 60         # seconds from one log line about callers that were ended to the next
+
+
+def _cut(sock):
+    """End a connection from outside the thread that serves it: whatever that
+    thread waits for on it comes back at once. The socket is shut below any TLS
+    that is on it, so the thread that owns the connection stays the only one
+    that writes to it."""
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class _Place:
+    """One caller's place on a loopback port.
+
+    Every account on the machine can reach such a port, so a caller that has
+    not shown who it is must not be able to keep the places to itself by
+    sitting on them. While such a caller is only waited for, its handler says
+    so here: the thread that serves it waits for the caller's next bytes, or
+    for something on the caller's behalf with an eye on the caller's
+    connection, and stops at once when that connection ends. If every place
+    is taken and a new caller arrives, the one waited for longest is ended
+    and the new one is served. Each has _GIVE_WAY_AFTER seconds first, so
+    that callers arriving without end do not end each other, and the browser
+    among them, in the middle of a handshake. A caller that has shown who it
+    is no longer waits in this sense, and keeps its place."""
+
+    def __init__(self, places=None):
+        self._places = places           # None: a place that is nobody's to take
+        self.given_up = False
+
+    def waits(self, sock):
+        """The caller is only waited for, and the thread that serves it stops
+        when `sock` ends. Said again whenever it has sent something, which
+        makes it the caller waited for least long. False if its place went to
+        another: the caller is over."""
+        return self._places is None or self._places.waits(self, sock)
+
+    def kept(self):
+        """Something is being done for the caller that its end would not
+        stop, or it has shown who it is, or its connection is about to be
+        closed. False if its place went to another in the meantime."""
+        return self._places is None or self._places.kept(self)
+
+
+class _Places:
+    """The callers of a port that are only being waited for, longest first."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._waiting = collections.OrderedDict()       # place -> (the socket, since when)
+
+    def waits(self, place, sock):
+        with self._lock:
+            if place.given_up:
+                return False
+            self._waiting[place] = sock, time.monotonic()
+            self._waiting.move_to_end(place)
+            return True
+
+    def kept(self, place):
+        with self._lock:
+            self._waiting.pop(place, None)
+            return not place.given_up
+
+    def give_way(self):
+        """End the caller that has been waited for longest. False if there is
+        none, or none that has had its time."""
+        with self._lock:
+            if not self._waiting:
+                return False
+            place, (sock, since) = next(iter(self._waiting.items()))
+            if time.monotonic() < since + _GIVE_WAY_AFTER:
+                return False
+            del self._waiting[place]
+            place.given_up = True
+            # Inside the lock. A handler says kept() before it closes its
+            # connection, and that waits for this lock, so the socket that is
+            # cut here is still the caller's.
+            _cut(sock)
+            return True
+
+
+def _serve_places(srv, handler, limit):
+    """Serve what connects to the listening socket `srv`, `limit` connections
+    at once, each on a thread of its own by `handler(conn, place)`. When all
+    places are taken, a new caller gets the next one that comes free, and a
+    caller that is only waited for is ended to free one (see _Place). If none
+    is free after _GIVE_WAY seconds, the new caller is told so and closed, so
+    that nobody who can reach the port makes this process hold threads and
+    sockets without end."""
+    free = threading.BoundedSemaphore(limit)
+    places = _Places()
+    ended, say_at = 0, 0.0          # callers ended and not yet in the log, and when they may be
+
+    def serve(conn, place):
+        try:
+            handler(conn, place)
+        finally:
+            place.kept()
+            free.release()
+
+    def find_place():
+        nonlocal ended
+        found, until = free.acquire(blocking=False), time.monotonic() + _GIVE_WAY
+        while not found and time.monotonic() < until:
+            ended += places.give_way()
+            # The thread of a caller that was ended stops at once and frees its place.
+            found = free.acquire(timeout=0.05)
+        return found
+
+    def say():
+        # Whoever can have callers ended at will gets no line in the log for each.
+        nonlocal ended, say_at
+        if ended and time.monotonic() >= say_at:
+            log('all %d places were taken, so callers that had not shown who they are were '
+                'ended to serve new ones, the one waited for longest first. Ended since the '
+                'line before this one: %d.' % (limit, ended))
+            ended, say_at = 0, time.monotonic() + _GIVE_WAY_SAID
+
+    while True:
+        # What the log is owed is said when its time comes, with or without a caller.
+        srv.settimeout(max(0.001, say_at - time.monotonic()) if ended else None)
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            say()
+            continue
+        # An answer goes out as a head and then a body. Left to itself TCP holds
+        # the body back until the far side has acknowledged the head.
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        found = find_place()
+        say()
+        if not found:
+            try:
+                conn.settimeout(5)
+                _http_reply(conn, 503, 'Service Unavailable',
+                            'this port serves %d connections at once and all are in use' % limit)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+            continue
+        place = _Place(places)
+        place.waits(conn)               # for its first bytes
+        threading.Thread(target=serve, args=(conn, place), daemon=True).start()
+
+
 def _serve_loopback(port, handler, limit):
     """_serve for a client that cannot open a Unix socket. The port is bound on
     127.0.0.1 alone. A port has no file mode and no peer credentials to check,
     so every account on the machine can reach it: whoever is to be kept out has
     to be kept out by the handler. `limit` is how many connections are served
-    at once. One more is told so and closed, so that nobody who can reach the
-    port can make this process hold threads and sockets without end."""
+    at once, and _serve_places says who gets a place when all are taken."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -862,30 +1015,7 @@ def _serve_loopback(port, handler, limit):
     log('listening on 127.0.0.1:%d' % srv.getsockname()[1])
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_a: sys.exit(0))
-    slots = threading.BoundedSemaphore(limit)
-
-    def serve(conn):
-        try:
-            handler(conn)
-        finally:
-            slots.release()
-
-    while True:
-        conn, _ = srv.accept()
-        # An answer goes out as a head and then a body. Left to itself TCP holds
-        # the body back until the far side has acknowledged the head.
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        if not slots.acquire(blocking=False):
-            try:
-                conn.settimeout(5)
-                _http_reply(conn, 503, 'Service Unavailable',
-                            'this port serves %d connections at once and all are in use' % limit)
-            except OSError:
-                pass
-            finally:
-                conn.close()
-            continue
-        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+    _serve_places(srv, handler, limit)
 
 
 def _pump(read, write, done):
@@ -991,6 +1121,16 @@ def _http_head(rd, line_limit=65536, most=256):
         k, _, v = h.decode('latin-1').partition(':')
         headers.append((k.strip(), v.strip()))
     return method, target, headers
+
+
+def _drop_head(rd, most=256):
+    """Read a request's head to its end and keep none of it, for a client that
+    is answered without a look at what it asked. False if it closed first."""
+    for _ in range(most + 1):
+        line = rd.line()
+        if not line:
+            return line is not None
+    raise ValueError('more than %d headers' % most)
 
 
 def _http_body(rd, hdr):
@@ -1255,6 +1395,7 @@ _STALL = 600                # a request or an answer that has stopped moving
 _JOINED_IDLE = 600          # joined connections with nothing sent either way
 _JOINED_HELD = 1 << 20      # bytes held for a side that is slow to read
 _TUNNELS = 256              # connections served at once
+_SITES = 256                # hosts anything is remembered of
 _UNREAD_FOR = 300           # how long a host's untrusted certificate is remembered
 
 _NO_TICKET = ('%s asks for a Kerberos ticket, and this workstation could not make one '
@@ -1404,13 +1545,40 @@ def _check_authority(directory, domain):
     return paths
 
 
+def _remove(*paths):
+    """Remove files that may or may not be there."""
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _remember(known, host, what):
+    """Keep this about a host, as the one used last, in the OrderedDict
+    `known`. Beyond _SITES of them the one used longest ago goes: a caller
+    names its host before it has shown who it is, so what is kept must not
+    grow with the names it can think of."""
+    known[host] = what
+    known.move_to_end(host)
+    while len(known) > _SITES:
+        known.popitem(last=False)
+
+
 def _make_site(work, csr, ca_crt, ca_key, host, days=_SITE_DAYS):
-    """Sign a certificate for one host name. Returns its path in `work`."""
+    """Sign a certificate for one host name. Returns its path in `work`, and
+    leaves nothing else there."""
     name = hashlib.sha256(host.encode('ascii')).hexdigest()[:32]
     ext, crt = os.path.join(work, name + '.ext'), os.path.join(work, name + '.crt')
     _write_file(ext, _SITE_EXT % host)
-    _openssl(['x509', '-req', '-in', csr, '-CA', ca_crt, '-CAkey', ca_key, '-set_serial',
-              _serial(), '-days', days, '-sha256', '-extfile', ext, '-out', crt])
+    try:
+        _openssl(['x509', '-req', '-in', csr, '-CA', ca_crt, '-CAkey', ca_key, '-set_serial',
+                  _serial(), '-days', days, '-sha256', '-extfile', ext, '-out', crt])
+    except RelayIdentityError:
+        _remove(crt)
+        raise
+    finally:
+        _remove(ext)
     return crt
 
 
@@ -1574,26 +1742,49 @@ class _RelayIdentity:
         os.chmod(self.site_key, 0o600)
         _openssl(['req', '-new', '-key', self.site_key, '-config',
                   os.path.join(self.work, 'site.cnf'), '-out', self.csr])
-        self._lock = threading.Lock()
-        self._made = {}                 # host -> (context, when it is made again)
+        self._lock = threading.Lock()               # held for a moment, to use _made
+        self._making = threading.Lock()             # held while a certificate is made
+        self._made = collections.OrderedDict()      # host -> (context, when it is made again)
 
     def context_for(self, host):
-        """The TLS context that answers a browser for this host."""
+        """The TLS context that answers a browser for this host. It is made for
+        any name in the realm, whether a host has that name or not, and one at
+        a time. A host that has one does not wait for those being made."""
         if not _HOST_NAME.match(host):
             raise RelayIdentityError('%r is not a name a certificate can be made for' % host[:80])
+        context = self._ready(host)
+        if context is None:
+            with self._making:
+                context = self._ready(host)         # made for another caller in the meantime
+                if context is None:
+                    context = self._context(host)
+                    until = time.time() + _SITE_DAYS * 86400 - _SITE_REMAKE_BELOW
+                    with self._lock:
+                        _remember(self._made, host, (context, until))
+        return context
+
+    def _ready(self, host):
+        """The context this host has already, or None."""
         with self._lock:
             context, until = self._made.get(host, (None, 0))
             if context is None or time.time() > until:
-                context = self._context(host)
-                self._made[host] = (context, time.time() + _SITE_DAYS * 86400 - _SITE_REMAKE_BELOW)
+                return None
+            self._made.move_to_end(host)
             return context
 
     def _context(self, host):
         crt = _make_site(self.work, self.csr, self.ca_crt, self.ca_key, host)
+        chain = crt[:-4] + '.pem'
+        try:
+            return self._load(host, crt, chain)
+        finally:
+            # The context holds the certificate from here on, or there is none.
+            _remove(crt, chain)
+
+    def _load(self, host, crt, chain):
         if not _verifies(self.root, self.ca_crt, crt, host):
             raise RelayIdentityError('the relay\'s authority does not sign for %s: it is limited '
                                      'to %s' % (host, self.domain))
-        chain = crt[:-4] + '.pem'
         _write_file(chain, _read_pem(crt) + _read_pem(self.ca_crt))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -1630,9 +1821,10 @@ class _RelayIdentity:
                                                    self.client_pin)
 
 
-def _join(a, b, to_a=b'', to_b=b'', idle=_JOINED_IDLE):
+def _join(a, b, to_a=b'', to_b=b'', idle=_JOINED_IDLE, tick=None):
     """Join two connections: what one sends the other receives, until either
-    ends or neither has moved a byte for `idle` seconds. Returns which.
+    ends or neither has moved a byte for `idle` seconds. Returns which. `tick`
+    is called each time bytes have gone either way.
 
     One thread carries both directions, because a TLS connection must not be
     read by one thread while another writes it. A side that is slow to read
@@ -1677,6 +1869,8 @@ def _join(a, b, to_a=b'', to_b=b'', idle=_JOINED_IDLE):
             moved = True
         if not moved:
             time.sleep(0.005)       # TLS wants the other direction first; do not spin
+        elif tick:
+            tick()
 
 
 def _realm_origin(origin, host_suffix):
@@ -1885,6 +2079,100 @@ class _BrowserTunnel:
         return hdr.get('connection', '').lower() != 'close'
 
 
+class _CallerLeft(Exception):
+    """The caller a host is being reached for no longer waits for it: its
+    connection ended, or was ended to give its place to another, or it went on
+    before it had its answer."""
+
+    def __init__(self):
+        super().__init__('the caller did not wait for its host to be reached')
+
+
+def _await(sock, to_write, until, conn):
+    """Wait until `sock` can be written to, or has something to read, with an
+    eye on the caller's connection `conn`. Raises socket.timeout once the
+    moment `until` has come, and _CallerLeft as soon as `conn` has anything to
+    read, its end included."""
+    readable, writable, _x = select.select([conn] if to_write else [conn, sock],
+                                           [sock] if to_write else [], [],
+                                           max(0, until - time.monotonic()))
+    if conn in readable:
+        raise _CallerLeft()
+    if not (readable or writable):
+        raise socket.timeout('timed out')
+
+
+def _dial_one(family, kind, proto, address, wait, conn):
+    """Connect to one address of a host. The connection is non-blocking."""
+    sock = socket.socket(family, kind, proto)
+    try:
+        sock.setblocking(False)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        failure = sock.connect_ex(address)
+        if failure == errno.EINPROGRESS:
+            _await(sock, True, time.monotonic() + wait, conn)
+            failure = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if failure:
+            raise OSError(failure, os.strerror(failure))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _dial(host, port, wait, conn, place):
+    """Connect to host:port as socket.create_connection does, each address
+    given `wait` seconds, for a caller that has not shown who it is. The
+    system looks the name up and cannot be stopped at that. From there on the
+    caller is only waited for: when its connection `conn` ends, so does this
+    (_CallerLeft)."""
+    if not place.kept():
+        raise _CallerLeft()
+    addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not place.waits(conn):
+        raise _CallerLeft()
+    failed = OSError('no address for %s' % host)
+    for family, kind, proto, _name, address in addresses:
+        try:
+            return _dial_one(family, kind, proto, address, wait, conn)
+        except OSError as exc:
+            failed = exc                    # the next address, if the name has one
+    raise failed
+
+
+def _dial_tls(host, port, context, wait, conn, place):
+    """_dial, then the TLS handshake with the host, which has `wait` seconds of
+    its own and ends with the caller too. What is wrong with the host's
+    certificate is raised as TLS raises it."""
+    sock = _dial(host, port, wait, conn, place)
+    try:
+        sock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+        until = time.monotonic() + wait
+        while True:
+            try:
+                sock.do_handshake()
+                return sock
+            except ssl.SSLWantReadError:
+                _await(sock, False, until, conn)
+            except ssl.SSLWantWriteError:
+                _await(sock, True, until, conn)
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _went_away(exc):
+    """Whether a handshake ended because the caller left it, however that
+    arrives: the connection ended, it was reset, or nothing came for the whole
+    wait. An end is named one way where an end without a closing message counts
+    as an end, which this relay asks TLS for, and another way where it does
+    not. A reset that came before TLS had taken the connection over arrives as
+    a connection that is no longer one."""
+    return (isinstance(exc, (ssl.SSLZeroReturnError, ssl.SSLEOFError, ConnectionError,
+                             socket.timeout))
+            or exc.errno == errno.ENOTCONN)
+
+
 class _BrowserRelay:
     """The listener's rules for a new connection, before any request."""
 
@@ -1892,14 +2180,17 @@ class _BrowserRelay:
         self.identity, self.upstream = identity, upstream
         self.host_suffix, self.verbose = host_suffix, verbose
         self._lock = threading.Lock()
-        self._unread = {}               # (host, port) -> (until when, what was wrong)
+        self._unread = collections.OrderedDict()    # (host, port) -> (until, what was wrong)
 
-    def _reach(self, host, port):
+    def _reach(self, host, port, conn, place):
         """Open the connection to the host, which settles how its tunnel is
         served. Returns (connection, None), or (None, what is wrong with its
         certificate) for a host this workstation does not trust. A host that
         cannot be reached at all gets a connection that is not open yet: the
-        first request tries once more and says what happened on a page."""
+        first request tries once more and says what happened on a page.
+
+        A host can take all of _CONNECT_WAIT and the caller has not shown who
+        it is, so this ends with the caller's connection (_CallerLeft)."""
         with self._lock:
             until, wrong = self._unread.get((host, port), (0, None))
         if time.monotonic() < until:
@@ -1907,13 +2198,13 @@ class _BrowserRelay:
         up = http.client.HTTPSConnection(host, port, context=self.upstream,
                                          timeout=_CONNECT_WAIT)
         try:
-            up.connect()
+            up.sock = _dial_tls(host, port, self.upstream, _CONNECT_WAIT, conn, place)
             up.sock.settimeout(_ANSWER_WAIT)
         except ssl.SSLCertVerificationError as exc:
             up.close()
             wrong = getattr(exc, 'verify_message', None) or str(exc)
             with self._lock:
-                self._unread[(host, port)] = (time.monotonic() + _UNREAD_FOR, wrong)
+                _remember(self._unread, (host, port), (time.monotonic() + _UNREAD_FOR, wrong))
             log('browser: %s:%d shows a certificate this workstation does not trust (%s). Its '
                 'tunnels are passed through unread, without a ticket, and the browser judges '
                 'the certificate itself.' % (host, port, wrong))
@@ -1922,29 +2213,74 @@ class _BrowserRelay:
             up.close()
         return up, None
 
-    def _pass_through(self, conn, host, port):
-        """Hand the tunnel to the host as it is, without reading it."""
+    def _pass_through(self, conn, host, port, place):
+        """Hand the tunnel to the host as it is, without reading it. Whoever is
+        at the browser's end of it can be asked for nothing, so it is a caller
+        that is only waited for, from its last byte on."""
         try:
-            far = socket.create_connection((host, port), timeout=_CONNECT_WAIT)
+            far = _dial(host, port, _CONNECT_WAIT, conn, place)
         except OSError as exc:
             _http_reply(conn, 502, 'Bad Gateway', 'No connection to %s: %s' % (host, exc))
             return
         try:
-            far.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
-            _join(conn, far)
+            if place.waits(conn):
+                _join(conn, far, tick=lambda: place.waits(conn))
         finally:
             far.close()
 
-    def open(self, conn):
+    @staticmethod
+    def _over(place, *connections):
+        """Close a caller's connections. Its place is told first, so that
+        nothing reaches for a connection that is being closed."""
+        place.kept()
+        for c in connections:
+            try:
+                if c is not None:
+                    c.close()
+            except OSError:
+                pass
+
+    def _handshake(self, context, conn, host, place):
+        """Answer the caller's handshake. Returns the connection with TLS on
+        it, or None when nobody is left to serve: the caller left, one side
+        refused the other, or the caller's place went to a newer one."""
+        tls, done = None, False
+        try:
+            # TLS takes the connection over first and shakes hands as a step
+            # of its own, so that the caller's place can name the connection
+            # to end while the handshake is waited for.
+            tls = context.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+            if place.waits(tls):
+                tls.do_handshake()
+                done = place.kept()
+        except OSError as exc:              # every TLS error is one
+            # A caller that left is its business and not an event. A browser
+            # drops its first handshake with a host that asks for a
+            # certificate, and comes back with the certificate in hand.
+            if not _went_away(exc):
+                if not isinstance(exc, ssl.SSLError):
+                    raise
+                # It showed a certificate that is not the one served here, or
+                # it does not trust the relay's own.
+                log('browser: the handshake for %s was refused: %s'
+                    % (host, getattr(exc, 'reason', None) or exc))
+        finally:
+            if not done:
+                self._over(place, tls)
+        return tls if done else None
+
+    def open(self, conn, place=None):
         """The first thing on a connection: a CONNECT that names the host.
         Returns the tunnel, or None once the connection has been dealt with in
-        full: refused, or passed through unread."""
+        full: refused, passed through unread, or ended because its place went
+        to a newer caller. `place` hears when the caller is only waited for."""
+        place = place or _Place()
         conn.settimeout(_HEAD_WAIT)
         rd = _HttpReader(conn)
         # Nobody has shown who they are yet, so this much is read and no more.
         head = _http_head(rd, line_limit=2048, most=32)
-        if head is None:
+        if head is None or not place.kept():
             return None
         method, target, _headers = head
         if method != 'CONNECT':
@@ -1967,55 +2303,54 @@ class _BrowserRelay:
             _http_reply(conn, 400, 'Bad Request', 'nothing may follow CONNECT before its answer')
             return None
 
-        up, _wrong = self._reach(host, port)
-        if up is None:
-            self._pass_through(conn, host, port)
-            return None
+        up = tls = tunnel = None
         try:
-            context = self.identity.context_for(host)
-        except RelayIdentityError as exc:
-            up.close()
-            log('browser: no tunnel to %s: %s' % (host, exc))
-            _http_reply(conn, 502, 'Bad Gateway', str(exc))
-            return None
-        conn.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
-        conn.settimeout(_HANDSHAKE_WAIT)
-        try:
-            tls = context.wrap_socket(conn, server_side=True)
-        except (ssl.SSLEOFError, ConnectionError, socket.timeout):
-            # A browser drops its first handshake with a host that asks for a
-            # certificate, and comes back with the certificate in hand.
-            up.close()
-            return None
-        except ssl.SSLError as exc:
-            # It showed a certificate that is not the one served here, or it
-            # does not trust the relay's own.
-            up.close()
-            log('browser: the handshake for %s was refused: %s'
-                % (host, getattr(exc, 'reason', None) or exc))
-            return None
-        if not self.identity.admits(tls):
-            # Said on a page, inside the handshake the browser did finish, and
-            # before a single byte of it has gone anywhere.
-            up.close()
-            log('browser: refused a browser that showed no certificate (asked for %s)' % host)
+            up, _wrong = self._reach(host, port, conn, place)
+            if up is None:
+                self._pass_through(conn, host, port, place)
+                return None
+            if not place.kept():
+                return None
             try:
-                tls.settimeout(_HEAD_WAIT)
-                if _http_head(_HttpReader(tls)) is not None:
-                    _http_reply(tls, 403, 'Forbidden', _NO_CERTIFICATE % host)
-            finally:
-                tls.close()
+                context = self.identity.context_for(host)
+            except RelayIdentityError as exc:
+                log('browser: no tunnel to %s: %s' % (host, exc))
+                _http_reply(conn, 502, 'Bad Gateway', str(exc))
+                return None
+            conn.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            conn.settimeout(_HANDSHAKE_WAIT)
+            tls = self._handshake(context, conn, host, place)
+            if tls is None:
+                return None
+            if self.identity.admits(tls):
+                tunnel = _BrowserTunnel(tls, host, port, self.upstream, up=up,
+                                        realm=self.host_suffix, verbose=self.verbose)
+                return tunnel
+            # Said on a page, inside the handshake the browser did finish, and
+            # before a single byte of it has gone anywhere. The host is let go
+            # of first: this caller is waited for, and nothing of it goes there.
+            up.close()
+            up = None
+            tls.settimeout(_HEAD_WAIT)
+            if place.waits(tls) and _drop_head(_HttpReader(tls)):
+                # A line is for one that asked for something. Firefox opens
+                # spare connections and lets go of one that is asked for a
+                # certificate, sometimes with the handshake done.
+                log('browser: refused a browser that showed no certificate (asked for %s)' % host)
+                _http_reply(tls, 403, 'Forbidden', _NO_CERTIFICATE % host)
             return None
-        return _BrowserTunnel(tls, host, port, self.upstream, up=up,
-                              realm=self.host_suffix, verbose=self.verbose)
+        finally:
+            if tunnel is None:
+                self._over(place, tls, up)
 
-    def handle(self, conn):
+    def handle(self, conn, place=None):
+        place = place or _Place()
         tunnel = None
         try:
-            tunnel = self.open(conn)
+            tunnel = self.open(conn, place)
             while tunnel is not None and tunnel.serve_one():
                 pass
-        except (ConnectionError, ssl.SSLEOFError, socket.timeout) as exc:
+        except (_CallerLeft, ConnectionError, ssl.SSLEOFError, socket.timeout) as exc:
             # The browser went away or stopped in the middle, which is its
             # business and not an event.
             if self.verbose:
@@ -2023,10 +2358,7 @@ class _BrowserRelay:
         except Exception as exc:
             log('browser: connection ended: %s' % exc)
         finally:
-            try:
-                (tunnel or conn).close()
-            except OSError:
-                pass
+            self._over(place, tunnel or conn)
 
 
 def serve_browser_port(port, directory, cafile=None, host_suffix=None, verbose=False):
