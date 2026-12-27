@@ -66,6 +66,11 @@ class FakeResponse:
         self._pos += len(out)
         return out
 
+    read1 = read
+
+    def close(self):
+        pass
+
 
 class FakeUpstream:
     """Stands in for http.client.HTTPSConnection: records what the proxy sent

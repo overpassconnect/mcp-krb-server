@@ -13,8 +13,9 @@ anywhere.
 | File | What | Fetched by |
 |---|---|---|
 | `setup.sh` | Linux: enrol in FreeIPA, then install the MCP client | a human |
-| `setup.ps1` | Windows: WSL2 Kerberos SSH, VS Code Remote-SSH, Firefox-in-WSL, and the MCP bridge | a human, or MDM |
+| `setup.ps1` | Windows: WSL2 Kerberos SSH, VS Code Remote-SSH, the MCP bridge, and the browser relay that signs the Windows browsers in | a human, or MDM |
 | `install-bridge.sh` | install the MCP bridge only | `setup.sh`, `setup.ps1`, or a human |
+| `install-browser-relay.sh` | the browser relay's half inside WSL: its certificates and its per-user unit | `install-bridge.sh`; run by `setup.ps1` |
 | `JsoncEdit.ps1` | helper used by `setup.ps1` | `setup.ps1` |
 | `mcp-krb-bridge.py` | the bridge itself | `install-bridge.sh` |
 | `mcp-krb-remote-bridge.py` | the half that holds nothing, for a host with no ticket | `install-bridge.sh` |
@@ -274,9 +275,16 @@ Idempotent, takes about a second, no admin rights needed if WSL2 already exists
 and no `-CaSha256` is given; with one, the realm CA goes into Windows' machine
 trust store too, which needs an elevated PowerShell (see [Realm CA](#realm-ca)).
 Other realms: `-Realm`, `-Domain`, `-Kdc`. Opt out of steps with `-SkipWsl` /
-`-SkipVSCode` / `-SkipMcp`. Safe to run non-interactively (Intune, SCCM,
-PSRemoting), where the host leaves `$PROFILE` empty and the script reconstructs
-the path.
+`-SkipVSCode` / `-SkipMcp` / `-SkipBrowserRelay`. Safe to run non-interactively
+(Intune, SCCM, PSRemoting), where the host leaves `$PROFILE` empty and the script
+reconstructs the path.
+
+One step is for a person and not for a machine: the
+[browser relay](#the-browser-relay), which comes with the MCP bridge. It is set
+up for the Windows account that runs the script, from an elevated PowerShell in
+that person's own session, and Windows puts one question to them on the way. A
+run without those (not elevated, or with no desktop, as under Intune) says so in
+one line, leaves the browsers alone and finishes everything else.
 
 Workstations are never enrolled in the realm; they only request tickets.
 
@@ -376,9 +384,10 @@ that machine still has `kssh` and not `wslssh`, so tell people the new name and 
 re-run together rather than one without the other.
 
 Those two cover SSH and VS Code Remote-SSH. If this workstation was also set up
-with `-McpUrl`, the same ticket serves MCP, so there is still nothing extra to
-type day to day, but see [MCP bridge](#mcp-bridge) for what breaks when the
-ticket expires.
+with `-McpUrl`, the same ticket serves MCP and, through the
+[browser relay](#the-browser-relay), the Windows browsers, so there is still
+nothing extra to type day to day, but see [MCP bridge](#mcp-bridge) for what
+breaks when the ticket expires.
 
 ### Realm CA
 
@@ -494,6 +503,10 @@ That does two things:
    the result before it replaces anything, and copies the original to
    `.claude.json.bak` first. Restart the app, or open a new session, to pick it
    up.
+
+With the bridge on the workstation, the same run goes on to set up the
+[browser relay](#the-browser-relay), which is the bridge serving the Windows
+browsers. `-SkipBrowserRelay` leaves that out.
 
 #### Why the registration goes through `wsl.exe`
 
@@ -789,9 +802,9 @@ the extension breaking. Run `wsl kinit -R`.
 
 ### Reaching a Kerberos-only web page from Windows
 
-A Windows browser cannot do this, and the failure is misleading enough to be
-worth stating plainly: you get an authentication dialog, you type the correct
-password, and the dialog comes straight back. Forever.
+A Windows browser left to itself cannot do this, and the failure is misleading
+enough to be worth stating plainly: you get an authentication dialog, you type
+the correct password, and the dialog comes straight back. Forever.
 
 Nothing is wrong with the password. SPNEGO never uses one. The browser is meant
 to answer the `WWW-Authenticate: Negotiate` challenge with a ticket from the
@@ -801,10 +814,145 @@ inside WSL, and a Windows process cannot see them. With nothing to answer with,
 the browser falls back to prompting; what you type goes up as Basic or NTLM,
 both of which the server refuses because it pins krb5; and you get a fresh 401.
 
-So the browser has to run where the ticket is, and **`setup.ps1` does this for
-you**. There is nothing to run by hand: it installs Firefox inside WSL and
-configures it, as part of the same single command that sets up SSH and the
-bridge. `-SkipFirefox` opts out on a machine that has no business browsing.
+The kit has two ways out. The ticket stays inside WSL in both.
+
+| Way | What it is | How you get it |
+|---|---|---|
+| [The browser relay](#the-browser-relay) | the Windows browsers you already use open realm pages signed in, through a relay inside WSL | set up wherever `setup.ps1` installs the MCP bridge; `-SkipBrowserRelay` leaves it out |
+| [Firefox inside WSL](#firefox-inside-wsl) | a second browser that runs where the ticket is | `-WslFirefox` |
+
+None of this is needed for pages that offer their own login form; it applies
+only where Kerberos is the sole accepted mechanism. The policy editor is one
+such page, and it also exposes `/admin/authz.json`, so
+`curl --negotiate -u : https://mcp.example.internal/admin/authz.json` reads and
+writes the same policy from a shell with no browser at all.
+
+#### The browser relay
+
+The relay is the bridge's `--browser-listen`: a port on `127.0.0.1`, served
+from inside WSL by a `systemd --user` unit that runs as you. The browsers of
+one Windows account are given a proxy rule that sends `https://` and `wss://`
+addresses under `-Domain` to that port, and every other address where it went
+before. For each request the relay makes a fresh `Negotiate` header from the
+ticket in WSL and sends the request on over https to the real host, whose
+certificate it checks against WSL's trust store, where step 2 put the realm CA.
+Edge, Chrome, Firefox and their relatives then open realm pages signed in, each
+with its own profile and extensions.
+
+A proxy cannot add a header to an https request that it only passes along, so
+the relay ends the browser's TLS connection itself, with a certificate it makes
+for the host that was asked for. That is why it has certificates of its own,
+and why the browsers have to be told to accept them.
+
+What `setup.ps1` puts in place, all of it for the one Windows account that runs
+the script:
+
+| Where | What | What for |
+|---|---|---|
+| WSL, `~/.config/mcp-krb/browser-relay/` | the relay's certificates, and the key that signs one certificate per realm host | answering the browsers |
+| WSL, `~/.config/systemd/user/` | `mcp-krb-browser-relay.service` | runs the relay as you, where the ticket is |
+| `Cert:\CurrentUser\My` | a client certificate, `mcp-krb browser relay client <id>`, whose key cannot be exported | the relay serves the browser that shows it, and refuses every other caller on the PC |
+| `Cert:\CurrentUser\Root` | the relay's top certificate, `mcp-krb browser relay root <id> (<domain>)` | the browsers accept the relay's answers for names under the domain |
+| Task Scheduler | `mcp-krb browser relay (<you>)` | keeps WSL running while you are logged on; the relay stops when WSL does |
+| `HKCU\Software\Policies` | for each browser, the proxy rule; for the Chromium family also which certificate to show the relay | points the browsers at the relay |
+
+Nothing here is machine-wide. Another account on the same PC gets no relay and
+trusts none of it, and the relay refuses that account if it connects to the
+port.
+
+The policies are written for Edge, Chrome, Brave, Vivaldi, Chromium and
+Firefox, whether installed or not, so a browser installed later needs no second
+run. A browser that already has a proxy policy from somebody else, for the
+account or for the machine, is left as it is and named in the output.
+
+**The question Windows asks.** The relay's top certificate goes into your
+account's Trusted Root store, and Windows asks before it adds one there. Before
+that question is put, `setup.ps1` reads the certificate and refuses it unless
+the limit is written into the certificate itself: a critical name constraint
+that permits names under `-Domain` and excludes every IP address, good for
+server certificates only, valid for two years at most. It then prints the
+thumbprint, so the dialog can be compared with it. With that limit the
+certificate cannot vouch for a site outside the realm, whoever holds its keys.
+Its own key is kept nowhere: it signs the one certificate below it and is gone.
+The key that signs the per-host certificates stays in WSL, readable by you
+alone.
+
+The realm CA is deliberately not used for this. The relay has to answer for
+every realm host, and a key that can do that before every machine that trusts
+the realm CA does not belong on a workstation. The relay's own certificate is
+believed by one account on one PC. [SECURITY.md [BR1]](../SECURITY.md#br1-the-browser-relay-on-a-windows-workstation)
+has the whole reasoning, what another program on the PC can and cannot do with
+the port, and what has and has not been run on a real workstation.
+
+**What it costs while it is on.**
+
+- Each browser shows "managed by your organization", and its proxy setting is
+  fixed by policy. The policy holds the values in the table above and nothing
+  else.
+- WSL keeps running while you are logged on. After `wsl --shutdown` the task
+  brings it back within five minutes.
+- Firefox asks once per site which certificate to show the relay. Choose the
+  one named `mcp-krb browser relay client` and leave "Remember this decision"
+  ticked. The Chromium family is told which one by policy and does not ask.
+- `setup.ps1` has to run from an elevated PowerShell, in the session of the
+  person who uses the browsers.
+
+**When it is not set up.** In each of these cases the step changes nothing and
+says why in one line. The rest of the run stands.
+
+- The workstation has no MCP bridge (no `-McpUrl`, or `-SkipMcp`). The relay is
+  part of the bridge.
+- The PowerShell is not elevated. Windows lets only an elevated process write
+  under `HKCU\Software\Policies`.
+- The PowerShell runs as another account than the one whose desktop it is, as
+  when a standard user elevates with an administrator's password. Everything in
+  the table is kept per account and would land in the administrator's.
+- The run has no desktop: Intune, SCCM, PSRemoting, or the SYSTEM account.
+- Windows sends the account's traffic through a proxy, whether a fixed one, a
+  proxy script or one it found on the network. A browser that is given a proxy
+  policy stops reading Windows' own setting, so the relay's rule would cut it
+  off from that proxy.
+- `-Domain` is a single label, or this WSL has no `wslg.exe` (`wsl --update`
+  brings it).
+
+A step that fails after its first change (the question answered No, say, or
+the relay not reachable from Windows) takes the browsers' policies, the task
+and the relay's unit away again before it reports the failure, so that no
+browser stays pointed at a relay nobody checked. That holds for a re-run as
+well: a relay that worked before a failed re-run is off after it, until a run
+succeeds. The run itself still ends well, since SSH and the bridge do not
+depend on the relay.
+
+**Day to day** there is nothing to run. The relay uses the ticket `wslkinit`
+gets, and `wslkinit` starts a relay that has stopped.
+
+| What you see on a realm page | What it means | What to do |
+|---|---|---|
+| a plain page saying the workstation could not make a Kerberos ticket | the ticket has run out | `wslkinit`, then load the page again |
+| a plain page saying this browser showed no certificate | the browser did not show the relay your account's certificate | in Firefox, choose `mcp-krb browser relay client` when asked; otherwise run `setup.ps1` again and restart the browser |
+| the browser's own proxy error (`ERR_PROXY_CONNECTION_FAILED` in the Chromium family, "The proxy server is refusing connections" in Firefox), for realm pages only | the relay is not running | `wslkinit`; after `wsl --shutdown`, wait for the task or run it from Task Scheduler |
+| the browser's own certificate warning for one realm host | WSL does not trust that host's certificate, so the relay stepped aside and the browser met the certificate itself. No ticket was sent | fix the host's certificate |
+
+**Taking it away** leaves the rest of the kit as it is:
+
+```powershell
+.\uninstall.ps1 -BrowserRelayOnly          # print what would go, change nothing
+.\uninstall.ps1 -BrowserRelayOnly -Yes     # apply it, from an elevated PowerShell
+```
+
+Every piece carries the kit's own name (the mark at the head of the proxy rule,
+the subjects of the two certificates, the task's name), so this finds them
+without an install manifest, and after a set-up that failed half-way. A proxy
+policy that is not the kit's is never touched. A plain `uninstall.ps1 -Yes`
+takes the relay out along with everything else. `-SkipBrowserRelay` on a later
+`setup.ps1` run sets up no relay and leaves one that is there alone.
+
+#### Firefox inside WSL
+
+The older way, and still there for a workstation that gets no relay or for
+someone who wants a browser that runs where the ticket is:
+`setup.ps1 -WslFirefox` installs Firefox inside WSL and configures it.
+`-SkipFirefox` overrules it, so a script that passes both gets no Firefox.
 
 What it does, and why each part is there:
 
@@ -849,12 +997,6 @@ entry generated from the `.desktop` file. Pin your own shortcut to
 `wslg.exe -d <distro> -- firefox` rather than the generated one: WSL puts that
 shortcut's icon under `%LOCALAPPDATA%\Temp`, and once Temp is cleared a pinned
 copy reports the program as moved or missing.
-
-None of this is needed for pages that offer their own login form; it applies
-only where Kerberos is the sole accepted mechanism. The policy editor is one
-such page, and it also exposes `/admin/authz.json`, so
-`curl --negotiate -u : https://mcp.example.internal/admin/authz.json` reads and
-writes the same policy from a shell with no browser at all.
 
 ## macOS
 
@@ -1329,6 +1471,19 @@ Apply it from PowerShell opened as Administrator when the install put the realm 
 into Windows' trust store: taking it out needs that, and `-Yes` refuses to start
 otherwise rather than remove everything else and the manifest with it. A CA that
 was trusted before the kit arrived stays.
+
+The same holds where the [browser relay](#the-browser-relay) is set up, because
+Windows lets only an elevated PowerShell take a browser policy out. The relay
+goes with the rest: the kit's values in the browsers' policies, the scheduled
+task, the two certificates of the account, and its unit and certificates inside
+WSL. It is the one part that is found by the names its pieces carry and not by
+the manifest, so that a set-up which failed before it could record anything
+can still be undone, and it can be removed alone:
+
+```powershell
+.\uninstall.ps1 -BrowserRelayOnly          # print the plan for the relay alone
+.\uninstall.ps1 -BrowserRelayOnly -Yes     # apply it; the rest of the kit stays
+```
 
 macOS uses the same `uninstall.sh`, which reads `uname` and takes the macOS
 paths: the kit's tree under `~/Library/Application Support/mcp-krb`, the

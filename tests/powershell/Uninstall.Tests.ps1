@@ -5,6 +5,13 @@
 # runner down with it, and nothing on the machine running the tests is touched.
 # The wsl.exe stub records its arguments, which is how the -d assertion and the
 # never---unregister assertion are made against what would really be executed.
+#
+# The browser relay's pieces are kept per Windows account and found by their
+# names, so for them the script is pointed at throwaway places through its
+# hooks: a registry key of the test's own in place of the policy keys, and
+# certificate stores of the test's own. The one piece with no throwaway place is
+# the scheduled task. No test registers one: the last Describe runs the script's
+# own function for the relay in this process and answers for the task itself.
 
 BeforeAll {
     $script:Script = Join-Path $PSScriptRoot '..\..\client\uninstall.ps1'
@@ -101,6 +108,100 @@ BeforeAll {
         $s.Add($cert)
         $s.Close()
         $cert
+    }
+
+    # setup.ps1's own function for the browsers' policies, so that what
+    # uninstall.ps1 is given to take out is what setup.ps1 writes.
+    $setupAst = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot '..\..\client\setup.ps1'), [ref]$null, [ref]$null)
+    $fromSetup = @('Get-RelayNames', 'Read-RelayKey', 'Test-RelayDomain', 'Get-RelayPacUrl', 'Get-RelayPacPrefix',
+                   'Get-RelayPolicyState', 'Set-RelayBrowserPolicies')
+    foreach ($fn in @($setupAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false))) {
+        if ($fromSetup -contains $fn.Name) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    }
+
+    # What the relay step leaves for one Windows account, made in throwaway
+    # places, with something beside each piece that is not the kit's and has to
+    # stay. The manifest in $Root gets the relay's record.
+    function New-RelayFixture {
+        param([string]$Root)
+        $base = 'HKCU:\Software\McpKrbRelayTest-' + [guid]::NewGuid().ToString('N')
+        $policies = Join-Path $base 'User'
+        $machine = Join-Path $base 'Machine'
+        New-Item -Path $machine -Force | Out-Null
+        New-Item -Path (Join-Path $policies 'Vivaldi') -Force | Out-Null
+        New-ItemProperty -LiteralPath (Join-Path $policies 'Vivaldi') -Name 'ProxyMode' -PropertyType String -Value 'direct' | Out-Null
+        New-Item -Path (Join-Path $policies 'Google\Chrome') -Force | Out-Null
+        New-ItemProperty -LiteralPath (Join-Path $policies 'Google\Chrome') -Name 'HomepageLocation' -PropertyType String -Value 'https://start.example/' | Out-Null
+        $null = Set-RelayBrowserPolicies -Domain 'example.internal' -Port 23456 `
+            -ClientCn 'mcp-krb browser relay client 0a1b2c3d' -PolicyRoot $policies -MachineRoot $machine
+        $roots = New-TestStore
+        $clients = New-TestStore
+        $copies = New-TestStore
+        $fx = [pscustomobject]@{
+            Base      = $base
+            Policies  = $policies
+            Roots     = $roots
+            Clients   = $clients
+            Copies    = $copies
+            Task      = 'mcp-krb browser relay test ' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+            Root      = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 0a1b2c3d (example.internal)'
+            OtherRoot = Add-TestCert -Store $roots -Subject 'mcp-krb browser relay root 11112222 (other.internal)'
+            RealmCa   = Add-TestCert -Store $roots -Subject 'Some Realm CA'
+            Client    = Add-TestCert -Store $clients -Subject 'mcp-krb browser relay client 0a1b2c3d'
+            LookAlike = Add-TestCert -Store $clients -Subject 'mcp-krb browser relay client 0a1b2c3d, O=somebody else'
+            Hooks     = @()
+        }
+        # Windows may file a copy of such a certificate among the intermediate
+        # authorities, so one is there to be found.
+        $s = New-Object Security.Cryptography.X509Certificates.X509Store((Split-Path $copies -Leaf), 'CurrentUser')
+        $s.Open('ReadWrite')
+        $s.Add($fx.Client)
+        $s.Close()
+        $fx.Hooks = @('-PolicyRoot', $policies, '-RelayRootStore', $roots, '-RelayClientStore', $clients,
+                      '-RelayCopyStore', $copies, '-RelayTaskName', $fx.Task)
+        $manifestPath = Join-Path $Root 'bin\mcp-krb-manifest.json'
+        $m = Get-Content -Raw $manifestPath | ConvertFrom-Json
+        $m | Add-Member -NotePropertyName browser_relay -NotePropertyValue ([pscustomobject]@{
+            domain = 'example.internal'; port = 23456; wsl_distro = 'Ubuntu-Relay'; task = $fx.Task
+            root_thumbprint = $fx.Root.Thumbprint; client_thumbprint = $fx.Client.Thumbprint; browsers = @('Edge', 'Chrome')
+        })
+        Set-Content -Path $manifestPath -Value ($m | ConvertTo-Json -Depth 6)
+        $fx
+    }
+    function Remove-RelayFixture($Fixture) {
+        if (-not $Fixture) { return }
+        Remove-Item -LiteralPath $Fixture.Base -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($store in $Fixture.Roots, $Fixture.Clients, $Fixture.Copies) { Remove-TestStore $store }
+    }
+    # The values of one registry key, by name, or none when the key is gone.
+    function Get-KeyValues([string]$Key) {
+        $values = @{}
+        if (Test-Path -LiteralPath $Key) {
+            $item = Get-Item -LiteralPath $Key
+            foreach ($name in $item.GetValueNames()) { $values[$name] = $item.GetValue($name) }
+            $item.Close()
+        }
+        $values
+    }
+
+    # uninstall.ps1's own functions for the relay, for the last Describe. The
+    # two that reach for the scheduled task are answered for here instead, and
+    # so are Say and Warn, which note what was said. Everything else in that
+    # Describe is the script's own code, run against the throwaway places.
+    $uninstallAst = [Management.Automation.Language.Parser]::ParseFile($script:Script, [ref]$null, [ref]$null)
+    $fromUninstall = @('Remove-RelayEmptyKey', 'Remove-RelayBrowserPolicies', 'Get-RelayClientCertificate',
+                       'Remove-RelayCertificate', 'Get-RelayRoots', 'Remove-BrowserRelay')
+    foreach ($fn in @($uninstallAst.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false))) {
+        if ($fromUninstall -contains $fn.Name) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    }
+    function Say($m) { [void]$said.Add([string]$m) }
+    function Warn($m) { [void]$said.Add('WARN ' + [string]$m) }
+    function Get-RelayKeepAlive { param([string]$Name) if ($Name -eq $RelayTaskName) { $registeredTask } }
+    function Unregister-RelayKeepAlive {
+        param([string]$Name)
+        [void]$said.Add("UNREGISTERED $Name")
+        $true
     }
 }
 
@@ -262,5 +363,249 @@ Describe 'uninstall.ps1 and the realm CA in Windows'' trust store' {
         $r.Code | Should -Be 0
         $r.Out | Should -Match $ours.Thumbprint
         (Join-Path $store $ours.Thumbprint) | Should -Exist
+    }
+}
+
+Describe 'uninstall.ps1 and the browser relay' {
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $codeDir = New-Tree -Root $root
+        $fx = New-RelayFixture -Root $root
+        $manifestPath = Join-Path $root 'bin\mcp-krb-manifest.json'
+        $wslLog = Join-Path $root 'wsl-args.log'
+    }
+    AfterEach {
+        Remove-RelayFixture $fx
+    }
+
+    It '-BrowserRelayOnly without -Yes names the relay''s pieces and changes nothing' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'DRY RUN'
+        $r.Out | Should -Match 'policies of Edge, Chrome, Brave, Chromium, Firefox'
+        $r.Out | Should -Match $fx.Root.Thumbprint
+        $r.Out | Should -Match $fx.OtherRoot.Thumbprint
+        $r.Out | Should -Match $fx.Client.Thumbprint
+        $r.Out | Should -Match 'WSL \(Ubuntu-Relay\)'
+        (Get-KeyValues (Join-Path $fx.Policies 'Microsoft\Edge')).ContainsKey('ProxySettings') | Should -BeTrue
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Exist
+        (Join-Path $fx.Clients $fx.Client.Thumbprint) | Should -Exist
+        $wslLog | Should -Not -Exist
+        (Get-Content -Raw $manifestPath) | Should -Match 'browser_relay'
+    }
+
+    It '-BrowserRelayOnly -Yes takes the kit''s values out of the browsers'' policies, and only those' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        foreach ($gone in 'Microsoft', 'BraveSoftware', 'Chromium', 'Mozilla') { (Join-Path $fx.Policies $gone) | Should -Not -Exist }
+        $chrome = Get-KeyValues (Join-Path $fx.Policies 'Google\Chrome')
+        (@($chrome.Keys) -join ',') | Should -Be 'HomepageLocation'
+        (Join-Path $fx.Policies 'Google\Chrome\AutoSelectCertificateForUrls') | Should -Not -Exist
+        (Get-KeyValues (Join-Path $fx.Policies 'Vivaldi'))['ProxyMode'] | Should -Be 'direct'
+        $fx.Policies | Should -Exist
+    }
+
+    It '-BrowserRelayOnly -Yes takes out the relay''s certificates for every domain, and no other certificate' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.OtherRoot.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.RealmCa.Thumbprint) | Should -Exist
+        (Join-Path $fx.Clients $fx.Client.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Copies $fx.Client.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Clients $fx.LookAlike.Thumbprint) | Should -Exist
+    }
+
+    It '-BrowserRelayOnly -Yes runs the relay''s own script in its distro, as the person and once' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        $calls = @(Get-Content $wslLog)
+        $calls.Count | Should -Be 1
+        $calls[0] | Should -Match '^-d Ubuntu-Relay -e sh -c '
+        $calls[0] | Should -Match '/opt/mcp-krb/install-browser-relay\.sh --uninstall'
+        $calls[0] | Should -Not -Match '-u root'
+    }
+
+    It '-BrowserRelayOnly -Yes leaves the rest of the kit, and takes only the relay''s record out of the manifest' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        (Join-Path $root 'bin\ssh-dispatch.bat') | Should -Exist
+        (Get-Content -Raw (Join-Path $codeDir 'settings.json')) | Should -Match 'remote\.SSH\.path'
+        (Get-Content -Raw (Join-Path $root 'profile.ps1')) | Should -Match 'Kerberos ssh via WSL'
+        (Get-Content -Raw (Join-Path $root '.claude.json')) | Should -Match 'internal-tools'
+        $m = Get-Content -Raw $manifestPath | ConvertFrom-Json
+        $m.PSObject.Properties.Name | Should -Not -Contain 'browser_relay'
+        $m.manifest_version | Should -Be 1
+        $m.wsl_distro | Should -Be 'Ubuntu-Test'
+        $m.claude_registration | Should -Be 'internal-tools'
+        @($m.created).Count | Should -Be 1
+    }
+
+    It '-BrowserRelayOnly -Yes can be run again, and then finds nothing' {
+        $null = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'none of its pieces is on Windows'
+    }
+
+    It '-BrowserRelayOnly needs no manifest, and then leaves WSL alone and says so' {
+        Remove-Item $manifestPath
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        (Join-Path $fx.Policies 'Microsoft') | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Clients $fx.Client.Thumbprint) | Should -Not -Exist
+        $r.Out | Should -Match 'no WSL distro is on record'
+        $wslLog | Should -Not -Exist
+        $manifestPath | Should -Not -Exist
+    }
+
+    It '-BrowserRelayOnly leaves a manifest it cannot read as it is' {
+        Set-Content -Path $manifestPath -Value '{broken'
+        $r = Invoke-Uninstall -Root $root -Extra (@('-BrowserRelayOnly', '-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        (Get-Content -Raw $manifestPath).Trim() | Should -Be '{broken'
+        (Join-Path $fx.Policies 'Microsoft') | Should -Not -Exist
+    }
+
+    It 'the whole uninstall takes the relay away too, and runs its script before the WSL side goes' {
+        $r = Invoke-Uninstall -Root $root -Extra (@('-Yes') + $fx.Hooks)
+        $r.Code | Should -Be 0
+        (Join-Path $fx.Policies 'Microsoft') | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Clients $fx.Client.Thumbprint) | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.RealmCa.Thumbprint) | Should -Exist
+        $calls = @(Get-Content $wslLog)
+        $relay = @($calls | Where-Object { $_ -match 'install-browser-relay\.sh --uninstall' })
+        $relay.Count | Should -Be 1
+        $relay[0] | Should -Match '^-d Ubuntu-Relay '
+        $asRoot = @($calls | Where-Object { $_ -match '-u root' })
+        $asRoot.Count | Should -BeGreaterThan 0
+        [array]::IndexOf($calls, $relay[0]) | Should -BeLessThan ([array]::IndexOf($calls, $asRoot[0]))
+        $manifestPath | Should -Not -Exist
+    }
+
+    It 'the whole uninstall as a dry run names the relay''s pieces and leaves them' {
+        $r = Invoke-Uninstall -Root $root -Extra $fx.Hooks
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'browser relay: remove its proxy rule'
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Exist
+        (Get-KeyValues (Join-Path $fx.Policies 'Microsoft\Edge')).ContainsKey('ProxySettings') | Should -BeTrue
+    }
+
+    It 'a run for another profile than the account''s own does not look for the relay' {
+        $r = Invoke-Uninstall -Root $root -Extra @('-Yes')
+        $r.Code | Should -Be 0
+        $r.Out | Should -Match 'browser relay: not looked for'
+        (Get-KeyValues (Join-Path $fx.Policies 'Microsoft\Edge')).ContainsKey('ProxySettings') | Should -BeTrue
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Exist
+        @(Get-Content $wslLog | Where-Object { $_ -match 'install-browser-relay' }).Count | Should -Be 0
+    }
+
+    It '-BrowserRelayOnly refuses a run for another profile than the account''s own' {
+        $r = Invoke-Uninstall -Root $root -Extra @('-BrowserRelayOnly', '-Yes')
+        $r.Code | Should -Be 1
+        $r.Out | Should -Match 'kept per Windows account'
+        $r.Out | Should -Match 'Nothing was removed'
+        (Get-Content -Raw $manifestPath) | Should -Match 'browser_relay'
+    }
+
+    It 'refuses some of the relay''s hooks without the others, and removes nothing' {
+        $r = Invoke-Uninstall -Root $root -Extra @('-Yes', '-PolicyRoot', $fx.Policies, '-RelayRootStore', $fx.Roots)
+        $r.Code | Should -Be 1
+        $r.Out | Should -Match 'come as a set'
+        (Join-Path $root 'bin\ssh-dispatch.bat') | Should -Exist
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Exist
+        (Get-KeyValues (Join-Path $fx.Policies 'Microsoft\Edge')).ContainsKey('ProxySettings') | Should -BeTrue
+    }
+
+    It 'never removes a certificate by anything but its thumbprint, and never a whole store or key' {
+        # Static guard: the relay's removals go through the two functions that
+        # take one named value or one thumbprint.
+        $text = Get-Content -Raw $script:Script
+        $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-BrowserRelay' }, $false)
+        $called = @($fn.Body.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true) |
+                    ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
+        foreach ($name in $called) {
+            @('Remove-RelayBrowserPolicies', 'Get-RelayKeepAlive', 'Get-RelayClientCertificate', 'Get-RelayRoots', 'Say', 'Warn',
+              'Unregister-RelayKeepAlive', 'Remove-RelayCertificate') | Should -Contain $name
+        }
+    }
+}
+
+Describe 'uninstall.ps1 and the task that keeps WSL running' {
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $null = New-Tree -Root $root
+        $fx = New-RelayFixture -Root $root
+        $wslLog = Join-Path $root 'wsl-args.log'
+        $said = New-Object Collections.ArrayList
+        # What uninstall.ps1 holds in variables of its own when it calls
+        # Remove-BrowserRelay.
+        $PolicyRoot = $fx.Policies
+        $RelayRootStore = $fx.Roots
+        $RelayClientStore = $fx.Clients
+        $RelayCopyStore = $fx.Copies
+        $RelayTaskName = $fx.Task
+        $WslCommand = Join-Path $root 'wsl-stub.cmd'
+        # The task as the scheduler hands one back. None is registered anywhere.
+        $registeredTask = [pscustomobject]@{
+            TaskName = $fx.Task; TaskPath = '\'
+            Actions  = @([pscustomobject]@{ Execute = 'C:\Program Files\WSL\wslg.exe'; Arguments = '-d Ubuntu-Task -- sleep infinity' })
+        }
+    }
+    AfterEach {
+        Remove-RelayFixture $fx
+    }
+
+    It 'removes the task, and reads from it which distro the relay is in when nothing else says' {
+        @(Remove-BrowserRelay -Act $true -Distro '')[-1] | Should -BeTrue
+        $said | Should -Contain "UNREGISTERED $($fx.Task)"
+        $calls = @(Get-Content $wslLog)
+        $calls.Count | Should -Be 1
+        $calls[0] | Should -Match '^-d Ubuntu-Task -e sh -c '
+    }
+
+    It 'takes the distro on record before the one the task names' {
+        $null = Remove-BrowserRelay -Act $true -Distro 'Ubuntu-Relay'
+        @(Get-Content $wslLog)[0] | Should -Match '^-d Ubuntu-Relay -e sh -c '
+    }
+
+    It 'reads no distro out of a task whose arguments are not the kit''s own' {
+        $registeredTask.Actions[0].Arguments = '-d Ubuntu-Task -- sleep infinity; id'
+        $null = Remove-BrowserRelay -Act $true -Distro ''
+        $wslLog | Should -Not -Exist
+        ($said -join "`n") | Should -Match 'WARN .*no WSL distro is on record'
+        $said | Should -Contain "UNREGISTERED $($fx.Task)"
+    }
+
+    It 'names the task in a dry run and leaves it, with everything else' {
+        @(Remove-BrowserRelay -Act $false -Distro '')[-1] | Should -BeTrue
+        ($said -join "`n") | Should -Match 'remove the scheduled task'
+        @($said | Where-Object { $_ -like 'UNREGISTERED*' }).Count | Should -Be 0
+        $wslLog | Should -Not -Exist
+        (Join-Path $fx.Roots $fx.Root.Thumbprint) | Should -Exist
+        (Join-Path $fx.Clients $fx.Client.Thumbprint) | Should -Exist
+    }
+
+    It 'takes the browsers away first and the certificates last' {
+        $null = Remove-BrowserRelay -Act $true -Distro ''
+        $order = @($said | ForEach-Object {
+            if ($_ -like '*remove its proxy rule*') { 'browsers' }
+            elseif ($_ -like 'UNREGISTERED*') { 'task' }
+            elseif ($_ -like '*WSL (Ubuntu-Task)*') { 'wsl' }
+            elseif ($_ -like '*certificate for it, and its key*') { 'client' }
+            elseif ($_ -like '*from this account''s trusted roots*') { 'root' }
+        })
+        ($order -join ',') | Should -Be 'browsers,task,wsl,client,root,root'
+    }
+
+    It 'is found by the task alone, when nothing else of the relay is left' {
+        $null = Remove-BrowserRelay -Act $true -Distro ''
+        $said.Clear()
+        @(Remove-BrowserRelay -Act $false -Distro '')[-1] | Should -BeTrue
+        $registeredTask = $null
+        @(Remove-BrowserRelay -Act $false -Distro '')[-1] | Should -BeFalse
     }
 }

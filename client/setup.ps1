@@ -37,6 +37,11 @@
 #            from wherever you copied an exported copy. Either way this script
 #            downloads from -BaseUrl, so point it at wherever the bundle is.
 #
+# With the bridge comes the browser relay (step 7): the Windows browsers of the
+# account that runs this script then sign in to https pages under -Domain with
+# the ticket in WSL. -SkipBrowserRelay leaves it out. -WslFirefox installs
+# Firefox inside WSL, beside the relay or on a workstation that has none.
+#
 # What the bridge install trusts: install-bridge.sh is fetched from -BaseUrl
 # over TLS and executed as root inside WSL. TLS is the whole of that assurance.
 # A compromised publisher, or anyone who can terminate TLS for it, serves
@@ -97,11 +102,17 @@ param(
     # on-behalf-of forwarding, pointless otherwise.
     [switch]$Forwardable,
     [switch]$SkipMcp,
-    # Firefox inside WSL. Installed by default because on Windows there is no
-    # alternative: the machine holds no Kerberos ticket outside WSL, so a Windows
-    # browser can never answer a Negotiate challenge and loops on a password
-    # prompt forever. Skip it on a machine that has no business browsing.
-    [switch]$SkipFirefox
+    # Firefox inside WSL, where the ticket is, with a Start menu entry. Opt-in:
+    # with the browser relay (step 7) the person's own Windows browsers sign in,
+    # and a second browser inside WSL is for a workstation that gets no relay or
+    # for someone who wants both.
+    [switch]$WslFirefox,
+    # Overrules -WslFirefox, so a script that passes it gets what it asks for.
+    [switch]$SkipFirefox,
+    # The browser relay is set up wherever the MCP bridge is installed. This
+    # leaves it out. A relay that an earlier run set up stays as it is:
+    # uninstall.ps1 -BrowserRelayOnly is what removes one.
+    [switch]$SkipBrowserRelay
 )
 $ErrorActionPreference = 'Stop'
 
@@ -202,9 +213,10 @@ function Get-WslDistros {
     @(wsl --list --quiet 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
 }
 # Run a multi-line bash script in WSL. Passing it inline to wsl.exe gets mangled
-# by argument parsing, so it goes via a temp file.
+# by argument parsing, so it goes via a temp file. It runs in the default distro
+# unless -Distro names another.
 function Invoke-WslScript {
-    param([string]$Script, [switch]$AsRoot)
+    param([string]$Script, [switch]$AsRoot, [string]$Distro = '')
     $tmp = Join-Path $env:TEMP ("wsl-setup-" + [guid]::NewGuid().ToString('N') + '.sh')
     try {
         Set-Content -Path $tmp -Value ($Script -replace "`r`n", "`n") -Encoding ascii -NoNewline
@@ -220,10 +232,13 @@ function Invoke-WslScript {
         # below already do. 2>&1 keeps the warning as captured data; the cast
         # collapses the ErrorRecord lines back to plain strings so the caller's
         # -contains / -like marker checks match as before.
+        $wslArgs = @()
+        if ($Distro) { $wslArgs += @('-d', $Distro) }
+        if ($AsRoot) { $wslArgs += @('-u', 'root') }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            if ($AsRoot) { $out = wsl -u root -e bash $wslPath 2>&1 } else { $out = wsl -e bash $wslPath 2>&1 }
+            $out = wsl @wslArgs -e bash $wslPath 2>&1
         } finally { $ErrorActionPreference = $prevEap }
         $out = @($out | ForEach-Object { [string]$_ })
         if ($LASTEXITCODE -ne 0) { throw "WSL step failed ($LASTEXITCODE): $out" }
@@ -273,6 +288,9 @@ function Add-RealmCaToStore {
 # (uninstall restores it verbatim). trusted_cert_thumbprints holds the SHA-1
 # thumbprint of each CA step 2b added to Windows' trust store, which is how the
 # Cert: drive names a certificate; it merges as a set, like created.
+# browser_relay describes the relay step 7 set up, and is the one record that
+# follows the latest run: a run that sets the relay up replaces it, a run whose
+# relay step failed removes it, and a run that left the relay alone keeps it.
 $Manifest = @{
     written_by               = 'setup.ps1'
     created                  = @()
@@ -325,6 +343,9 @@ function Merge-InstallManifest {
         if ($doc.PSObject.Properties.Name -contains 'wsl_distro') {
             $out['wsl_distro'] = $doc.wsl_distro
         }
+        if ($doc.PSObject.Properties.Name -contains 'browser_relay') {
+            $out['browser_relay'] = $doc.browser_relay
+        }
     }
     foreach ($i in @($Fragment.created))      { if ($out['created'] -notcontains $i)      { $out['created'] += $i } }
     foreach ($i in @($Fragment.created_dirs)) { if ($out['created_dirs'] -notcontains $i) { $out['created_dirs'] += $i } }
@@ -363,6 +384,10 @@ function Merge-InstallManifest {
     }
     if ($Fragment.ContainsKey('wsl_distro')) {
         $out['wsl_distro'] = $Fragment.wsl_distro
+    }
+    if ($Fragment.ContainsKey('browser_relay')) {
+        if ($null -eq $Fragment.browser_relay) { $out.Remove('browser_relay') }
+        else { $out['browser_relay'] = $Fragment.browser_relay }
     }
     $json = $out | ConvertTo-Json -Depth 6
     # No BOM, same reason as .claude.json below: 5.1's utf8 writes one and JSON
@@ -444,8 +469,10 @@ if ($distros.Count -gt 0) {
 $fwd = if ($Forwardable) { 'true' } else { 'false' }
 $caWant = $CaSha256.ToLower()
 # Interpolated into the WSL script below as a literal 1 or 0, so the bash side
-# needs no PowerShell-typed value.
-$skipFf = if ($SkipFirefox) { '1' } else { '0' }
+# needs no PowerShell-typed value. Firefox inside WSL is installed when it is
+# asked for and never otherwise; one that is already there is left alone.
+$wantFirefox = [bool]$WslFirefox -and -not $SkipFirefox
+$skipFf = if ($wantFirefox) { '0' } else { '1' }
 $bash = @"
 set -e
 export DEBIAN_FRONTEND=noninteractive
@@ -751,13 +778,13 @@ if ($wslStep2 -contains 'CA-UNPINNED') {
 } elseif ($wslStep2 -contains 'CA-SKIP') {
     Warn "realm CA endpoint unreachable (http://$Kdc/ipa/config/ca.crt). SSH works; HTTPS to internal hosts will not until this is installed."
 }
-# Firefox is the only browser on a Windows workstation that can answer a
-# Negotiate challenge, so a failure here is worth naming rather than swallowing.
-if ($wslStep2 -contains 'FF-OK') {
+# Firefox inside WSL was asked for (-WslFirefox), so a failure here is worth
+# naming rather than swallowing. Not asked for, there is nothing to say: the
+# closing lines tell which browsers on this PC reach Kerberos pages.
+$ffInWsl = $wslStep2 -contains 'FF-OK'
+if ($ffInWsl) {
     Say "Firefox: installed in WSL, trusted-uris locked to .$Domain (open it from the Start menu)"
-} elseif ($wslStep2 -contains 'FF-SKIP' -and $SkipFirefox) {
-    Say 'Firefox: skipped (-SkipFirefox)'
-} else {
+} elseif ($wantFirefox) {
     $ffKey = @($wslStep2 | Where-Object { $_ -like 'FF-KEY-MISMATCH*' })
     if ($ffKey) {
         Warn "Firefox NOT installed: Mozilla's signing key did not match the expected fingerprint ($ffKey)."
@@ -778,10 +805,6 @@ if ($wslStep2 -contains 'FF-OK') {
     } elseif ($wslStep2 -contains 'FF-SKIP') {
         Warn 'Firefox NOT installed: could not reach packages.mozilla.org.'
     }
-    if (-not $SkipFirefox) {
-        Warn "Without it, Kerberos-only web pages cannot be reached from this machine at all:"
-        Warn "a Windows browser holds no ticket and will prompt for a password forever."
-    }
 }
 
 # A Start menu entry, because installing a browser nobody can launch is not
@@ -791,9 +814,9 @@ if ($wslStep2 -contains 'FF-OK') {
 # a property of the install rather than of WSLg's mood.
 #
 # The name matters as much as the shortcut. A Windows Firefox may well be in the
-# Start menu already, and 'Firefox' next to 'Firefox' is how someone opens the
-# one that cannot authenticate and concludes the realm is broken.
-if ($wslStep2 -contains 'FF-OK' -and -not $SkipFirefox) {
+# Start menu already, and 'Firefox' next to 'Firefox' leaves nobody able to tell
+# which one they opened when a page asks for a password.
+if ($ffInWsl) {
     $wslgExe = Join-Path $env:ProgramFiles 'WSL\wslg.exe'
     $distroName = if ($Manifest.wsl_distro) { $Manifest.wsl_distro } else { $distros[0] }
     if ((Test-Path $wslgExe) -and $distroName) {
@@ -808,10 +831,10 @@ if ($wslStep2 -contains 'FF-OK' -and -not $SkipFirefox) {
             $s.Arguments        = "-d $distroName --cd `"~`" -- firefox"
             $s.WorkingDirectory = Split-Path $wslgExe -Parent
             $s.IconLocation     = "$wslgExe,0"
-            $s.Description      = "Firefox inside WSL - the only browser on this machine that can answer a Kerberos Negotiate challenge"
+            $s.Description      = "Firefox inside WSL, where the Kerberos ticket is"
             $s.Save()
             if (-not $existed) { $Manifest.created += $lnk }
-            Say 'Start menu: "Firefox (WSL)" added (the plain "Firefox" entry, if any, is the Windows one and cannot authenticate)'
+            Say 'Start menu: "Firefox (WSL)" added (the plain "Firefox" entry, if any, is the Windows one)'
         } catch {
             Warn "Firefox is installed in WSL but the Start menu shortcut could not be written: $_"
             Warn "Launch it with: wsl.exe -d $distroName -- firefox"
@@ -997,11 +1020,16 @@ $kept += "function krb-put { `$a=@(`$args); if(`$a.Count -gt 0 -and `$a[0] -matc
 # was added. --windows-git has it give Windows git the realm identity too, not
 # only WSL's: a checkout on the Windows filesystem is committed to by either.
 #
+# The browser relay is looked at in the same breath and by the same rule: its
+# script starts a relay that was set up and has stopped, says when the relay's
+# certificates are near their end, and is silent otherwise. Where step 7 set no
+# relay up there is no unit, and it does nothing.
+#
 # There is no Windows equivalent to fall back on: this estate holds no tickets
 # outside WSL, so unlike ssh and git there is no native `kinit` these could
 # shadow. Naming them wsl* anyway keeps one rule for the whole set rather than
 # an exception to remember.
-$kept += "function wslkinit { if (`$args.Count) { wsl.exe -e kinit @args } else { wsl.exe -e kinit $IpaUser@$Realm }; if (`$?) { wsl.exe -e sh -c '[ -x /opt/mcp-krb/install-anchor.sh ] && /opt/mcp-krb/install-anchor.sh --mcp-url $McpBase/ --domain $Domain --ipa-url https://$Kdc --windows-git' } }   # Kerberos kinit via WSL (setup.ps1)"
+$kept += "function wslkinit { if (`$args.Count) { wsl.exe -e kinit @args } else { wsl.exe -e kinit $IpaUser@$Realm }; if (`$?) { wsl.exe -e sh -c '[ -x /opt/mcp-krb/install-anchor.sh ] && /opt/mcp-krb/install-anchor.sh --mcp-url $McpBase/ --domain $Domain --ipa-url https://$Kdc --windows-git; if [ -x /opt/mcp-krb/install-browser-relay.sh ]; then /opt/mcp-krb/install-browser-relay.sh --start; fi' } }   # Kerberos kinit via WSL (setup.ps1)"
 $kept += "function wslklist { wsl.exe -e klist @args }   # Kerberos klist via WSL (setup.ps1)"
 $kept += "function wslkdestroy { wsl.exe -e kdestroy @args }   # Kerberos kdestroy via WSL (setup.ps1)"
 Set-Content -Path $profilePath -Value $kept -Encoding ascii
@@ -1381,6 +1409,947 @@ if ($mcpDone) {
     }
 }
 
+# --- 7. browser relay (comes with the MCP bridge; -SkipBrowserRelay) ---------
+# A Windows browser has no way to the ticket: it takes a Negotiate token from
+# Windows alone, and this kit keeps the ticket in WSL. The relay is a port on
+# this PC's loopback, served by the bridge inside WSL, that the browsers of this
+# Windows account use as their proxy for https addresses under -Domain and for
+# nothing else. It answers them with certificates of its own, adds a fresh
+# Negotiate header from the WSL ticket to each request and sends it on over
+# https to the real host.
+#
+# What that takes on Windows, all of it for this account alone:
+#   a client certificate    in this account's Personal store, with a key that
+#                           cannot be exported. The relay serves whoever shows
+#                           it and nobody else on this PC.
+#   the relay's top         in this account's Trusted Root store. Windows asks
+#   certificate             the person before it is added. It vouches for names
+#                           under -Domain only, which this script reads from the
+#                           certificate itself before the question is put.
+#   a scheduled task        that keeps WSL running while this person is logged
+#                           on. WSL stops when nothing started from Windows is
+#                           using it, and the relay would stop with it.
+#   browser policies        under HKCU: the proxy rule, and which certificate to
+#                           show the relay. Written last, and only once the
+#                           relay has answered this account and refused a caller
+#                           without the certificate.
+#
+# Nothing here is machine-wide, and nothing here is fatal: a workstation where
+# the relay cannot be set up keeps all that steps 1 to 6 gave it. A step that
+# fails part-way takes the browsers' policies, the task and the relay's unit
+# away again, so that no browser stays pointed at a relay nobody checked.
+
+# Every name the relay goes by on Windows, in one place. uninstall.ps1 carries
+# the same names, because it finds what to remove by them and not by a record
+# that a failed run may never have written.
+function Get-RelayNames {
+    @{
+        PacMark    = '/* mcp-krb browser relay */'
+        ClientCn   = 'mcp-krb browser relay client'
+        RootCn     = 'mcp-krb browser relay root'
+        Task       = 'mcp-krb browser relay'
+        # A browser's name and its key under Software\Policies. These all read
+        # the same two policies. Firefox has its own and is handled apart.
+        Chromium   = [ordered]@{
+            'Edge'     = 'Microsoft\Edge'
+            'Chrome'   = 'Google\Chrome'
+            'Brave'    = 'BraveSoftware\Brave'
+            'Vivaldi'  = 'Vivaldi'
+            'Chromium' = 'Chromium'
+        }
+        Firefox    = 'Mozilla\Firefox'
+        ProxyNames = @('ProxySettings', 'ProxyMode', 'ProxyPacUrl', 'ProxyServer', 'ProxyBypassList')
+    }
+}
+
+# The values of one registry key and how many keys it has below it, or $null
+# when there is no such key.
+function Read-RelayKey {
+    param([Parameter(Mandatory)][string]$Key)
+    if (-not (Test-Path -LiteralPath $Key)) { return $null }
+    $item = Get-Item -LiteralPath $Key
+    try {
+        $values = @{}
+        foreach ($name in $item.GetValueNames()) { $values[$name] = $item.GetValue($name) }
+        [pscustomobject]@{ Values = $values; SubKeys = $item.SubKeyCount }
+    } finally { $item.Close() }
+}
+
+# Whether a domain is one the relay can be set up for: a DNS name of two labels
+# or more. One label alone would be a whole top-level name, and the relay's
+# certificate vouches for every name under its domain.
+function Test-RelayDomain {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Domain)
+    $Domain -match '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+}
+
+# The proxy rule, as the address a browser is given for it: a data: URL, so
+# there is no file to keep and no server to ask. https and wss addresses under
+# the domain go to the relay, and everything else goes where it went before.
+# The rule opens with the kit's mark, which is how a value is known to be this
+# kit's own later on.
+function Get-RelayPacUrl {
+    param([Parameter(Mandatory)][string]$Domain,
+          [Parameter(Mandatory)][ValidateRange(1024, 65535)][int]$Port)
+    # The domain becomes part of a script that browsers run, so it is held to
+    # the shape of a DNS name here too, whatever the caller checked.
+    if (-not (Test-RelayDomain $Domain)) { throw "'$Domain' is not a DNS domain the relay can be set up for." }
+    $d = $Domain.ToLower()
+    $pac = (Get-RelayNames).PacMark +
+        ' function FindProxyForURL(url, host) { return (url.substring(0, 6) == "https:" || url.substring(0, 4) == "wss:")' +
+        ' && (host == "' + $d + '" || dnsDomainIs(host, ".' + $d + '")) ? "PROXY 127.0.0.1:' + $Port + '" : "DIRECT"; }'
+    'data:application/x-ns-proxy-autoconfig;base64,' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pac))
+}
+# The mark as it stands at the head of such an address. It is 27 characters, a
+# whole number of 3-byte groups, so its base64 form is the same in front of
+# every rule that opens with it.
+function Get-RelayPacPrefix {
+    'data:application/x-ns-proxy-autoconfig;base64,' +
+        [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes((Get-RelayNames).PacMark))
+}
+
+# What one browser's proxy policy is now: 'none', 'ours' (this kit's own value,
+# from this run or an earlier one) or 'other'. A browser with another proxy
+# policy is somebody's decision and is left as it is, and a machine-wide one
+# overrules anything written for one account anyway.
+function Get-RelayPolicyState {
+    param([Parameter(Mandatory)][string]$Browser,
+          [string]$PolicyRoot = 'HKCU:\Software\Policies',
+          [string]$MachineRoot = 'HKLM:\Software\Policies')
+    $n = Get-RelayNames
+    $prefix = Get-RelayPacPrefix
+    if ($Browser -eq 'Firefox') {
+        if (Read-RelayKey (Join-Path $MachineRoot ($n.Firefox + '\Proxy'))) { return 'other' }
+        $key = Read-RelayKey (Join-Path $PolicyRoot ($n.Firefox + '\Proxy'))
+        if (-not $key -or ($key.Values.Count -eq 0 -and $key.SubKeys -eq 0)) { return 'none' }
+        $rest = @($key.Values.Keys | Where-Object { @('AutoConfigURL', 'Mode') -notcontains $_ })
+        if (([string]$key.Values['AutoConfigURL']).StartsWith($prefix) -and $rest.Count -eq 0 -and $key.SubKeys -eq 0) {
+            return 'ours'
+        }
+        return 'other'
+    }
+    $machine = Read-RelayKey (Join-Path $MachineRoot $n.Chromium[$Browser])
+    if ($machine) {
+        foreach ($name in $n.ProxyNames) { if ($machine.Values.ContainsKey($name)) { return 'other' } }
+    }
+    $key = Read-RelayKey (Join-Path $PolicyRoot $n.Chromium[$Browser])
+    if (-not $key) { return 'none' }
+    $state = 'none'
+    foreach ($name in $n.ProxyNames) {
+        if (-not $key.Values.ContainsKey($name)) { continue }
+        if ($name -eq 'ProxySettings' -and ([string]$key.Values[$name]).Contains($prefix)) { $state = 'ours' }
+        else { return 'other' }
+    }
+    $state
+}
+
+# Whether Windows sends this account's traffic through a proxy, as words for a
+# message, or $null. A browser that is given a proxy policy stops reading
+# Windows' own setting, so on such a PC the relay's rule would cut the browsers
+# off from their proxy, and with it from everything outside the realm.
+function Get-RelayWindowsProxy {
+    param([string]$UserKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+          [string]$UserPolicyKey = 'HKCU:\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings',
+          [string]$MachineKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+          [string]$MachinePolicyKey = 'HKLM:\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings',
+          [switch]$SettingsOnly)
+    $keys = @($UserKey, $UserPolicyKey, $MachinePolicyKey)
+    $policy = Read-RelayKey $MachinePolicyKey
+    # With this policy Windows keeps one proxy setting for the whole PC.
+    if ($policy -and $policy.Values['ProxySettingsPerUser'] -eq 0) { $keys += $MachineKey }
+    foreach ($k in $keys) {
+        $read = Read-RelayKey $k
+        if (-not $read) { continue }
+        if ([string]$read.Values['AutoConfigURL']) { return 'a proxy script (AutoConfigURL)' }
+        if ($read.Values['ProxyEnable'] -eq 1 -and [string]$read.Values['ProxyServer']) {
+            return "the proxy $($read.Values['ProxyServer'])"
+        }
+    }
+    if ($SettingsOnly) { return $null }
+    # A proxy that Windows finds on the network (WPAD) is in none of those, so
+    # Windows is asked where it would send a request for a public name. Nothing
+    # is sent to that name.
+    try {
+        $probe = [Uri]'https://www.example.com/'
+        $via = [Net.WebRequest]::GetSystemWebProxy().GetProxy($probe)
+        if ($via -and $via.AbsoluteUri -ne $probe.AbsoluteUri) {
+            return "the proxy $($via.Authority), which it found on the network"
+        }
+    } catch { }
+    $null
+}
+
+# A port for the relay: outside the ranges Windows has set aside, and free on
+# this PC's loopback right now. WSL carries a port the relay listens on inside
+# it over to the same number here, so both sides have to be able to have it.
+# The WSL side says so itself when it cannot, and the caller then asks again.
+function Test-RelayPortFree {
+    param([Parameter(Mandatory)][int]$Port)
+    if ($Port -lt 1024 -or $Port -gt 65535) { return $false }
+    try {
+        $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
+        $listener.Start()
+        $listener.Stop()
+        $true
+    } catch { $false }
+}
+function Get-RelayPort {
+    param([int[]]$Avoid = @())
+    $reserved = @()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = @(& netsh int ipv4 show excludedportrange protocol=tcp 2>$null) }
+    catch { $lines = @() }
+    finally { $ErrorActionPreference = $prevEap }
+    foreach ($line in $lines) {
+        if ([string]$line -match '^\s*(\d+)\s+(\d+)') { $reserved += ,@([int]$Matches[1], [int]$Matches[2]) }
+    }
+    for ($try = 0; $try -lt 400; $try++) {
+        $p = Get-Random -Minimum 20000 -Maximum 30000
+        if ($Avoid -contains $p) { continue }
+        $aside = $false
+        foreach ($r in $reserved) { if ($p -ge $r[0] -and $p -le $r[1]) { $aside = $true; break } }
+        if ($aside) { continue }
+        if (Test-RelayPortFree $p) { return $p }
+    }
+    throw 'no free port was found between 20000 and 29999'
+}
+
+function Get-RelaySha256 {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { -join ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') }) }
+    finally { $sha.Dispose() }
+}
+
+function ConvertTo-RelayPem {
+    param([Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    $body = [Convert]::ToBase64String($Certificate.RawData, [Base64FormattingOptions]::InsertLineBreaks) -replace "`r`n", "`n"
+    "-----BEGIN CERTIFICATE-----`n$body`n-----END CERTIFICATE-----"
+}
+# Whether bytes have the outer shape of one certificate: a single DER sequence
+# that is all there is and that opens with another sequence. A bundle of
+# certificates opens with an object identifier and a key store with a number.
+function Test-RelayCertificateShape {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    if ($Bytes.Length -lt 8 -or $Bytes[0] -ne 0x30) { return $false }
+    $at = 2
+    $length = [int]$Bytes[1]
+    if ($length -ge 0x80) {
+        $octets = $length -band 0x7F
+        if ($octets -lt 1 -or $octets -gt 3) { return $false }
+        $length = 0
+        for ($i = 0; $i -lt $octets; $i++) { $length = ($length -shl 8) -bor $Bytes[2 + $i] }
+        $at = 2 + $octets
+    }
+    ($at + $length -eq $Bytes.Length) -and ($Bytes[$at] -eq 0x30)
+}
+# The one certificate in a PEM text. Windows reads more than certificates from
+# such bytes, a bundle or a store that carries a private key among them. So
+# the bytes are held to the shape of one certificate before Windows is shown
+# them, and what Windows read is held against the bytes afterwards: one
+# certificate, whole, and nothing else.
+function ConvertFrom-RelayPem {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Pem)
+    if ($Pem -notmatch '^\s*-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----\s*$') {
+        throw 'the text is not one certificate in PEM'
+    }
+    try { $bytes = [Convert]::FromBase64String(($Matches[1] -replace '\s', '')) }
+    catch { throw 'the text is not one certificate in PEM' }
+    if (-not (Test-RelayCertificateShape $bytes)) { throw 'the text holds something other than one certificate' }
+    $read = New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, $bytes)
+    if ($read.HasPrivateKey -or [BitConverter]::ToString($read.RawData) -ne [BitConverter]::ToString($bytes)) {
+        throw 'the text holds something other than one certificate'
+    }
+    $read
+}
+
+# What is run inside WSL to set the relay up: the kit's script, with this
+# account's certificate on its standard input. A certificate in PEM is base64
+# between two fixed lines, so nothing in it can end the quoted here-document.
+# The script's exit code comes back as a line, so that what it said on the way
+# comes back with it.
+function Get-RelaySetupScript {
+    param([Parameter(Mandatory)][string]$Kit,
+          [Parameter(Mandatory)][int]$Port,
+          [Parameter(Mandatory)][string]$Domain,
+          [Parameter(Mandatory)][string]$ClientPem)
+    if (-not (Test-RelayDomain $Domain)) { throw "'$Domain' is not a DNS domain the relay can be set up for." }
+    if ($ClientPem -notmatch '^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----$') {
+        throw 'the certificate for the relay is not in PEM'
+    }
+    @(
+        "$Kit --port $Port --domain '$($Domain.ToLower())' --client-cert - <<'MCPKRB_CLIENT_CERTIFICATE' || echo RELAY-EXIT=`$?"
+        $ClientPem
+        'MCPKRB_CLIENT_CERTIFICATE'
+        'echo RELAY-RAN'
+    ) -join "`n"
+}
+
+# This account's certificates for the relay: every one this kit made, and among
+# them the one to keep using, if any will do. One will do when its key is here
+# and it has more than a month left, so the certificate is replaced in good
+# time by whichever run comes first, and never while it is still good.
+function Get-RelayClientCertificate {
+    param([string]$Store = 'Cert:\CurrentUser\My',
+          [int]$MinDays = 30)
+    # The whole subject is that one name, and the certificate is its own issuer.
+    $named = '^CN=' + [regex]::Escape((Get-RelayNames).ClientCn) + ' [0-9a-f]{8}$'
+    $mine = @(Get-ChildItem -LiteralPath $Store | Where-Object { $_.Subject -match $named -and $_.Issuer -eq $_.Subject })
+    $now = Get-Date
+    $good = @($mine | Where-Object { $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now.AddDays($MinDays) } |
+              Sort-Object NotAfter -Descending)
+    [pscustomobject]@{ Keep = $(if ($good.Count -gt 0) { $good[0] } else { $null }); All = $mine }
+}
+
+# Makes that certificate. It proves one thing, that its holder is this Windows
+# account, and can do nothing else: it signs no certificate, it is of use to a
+# TLS client only, and its key is made inside Windows' key store marked as not
+# exportable, so no copy of the key exists to hand to another machine.
+function New-RelayClientCertificate {
+    param([string]$Store = 'Cert:\CurrentUser\My',
+          [string]$CopyStore = 'Cert:\CurrentUser\CA')
+    $bytes = New-Object byte[] 4
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $cn = (Get-RelayNames).ClientCn + ' ' + (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+    $made = New-SelfSignedCertificate -Type Custom -Subject "CN=$cn" `
+        -FriendlyName 'Kerberos browser relay (mcp-krb)' `
+        -CertStoreLocation $Store `
+        -KeyAlgorithm ECDSA_nistP256 -HashAlgorithm SHA256 `
+        -KeyExportPolicy NonExportable -KeyUsage DigitalSignature `
+        -Provider 'Microsoft Software Key Storage Provider' `
+        -NotAfter (Get-Date).AddDays(730) `
+        -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.2')
+    # Windows is known to file a copy of a certificate that is its own issuer
+    # among the intermediate authorities. Such a copy has no key and grants
+    # nothing. If one is there it is taken out, so that the Personal store
+    # holds all there is of this certificate.
+    Remove-RelayCertificate -Thumbprint $made.Thumbprint -Store $CopyStore
+    # Read back from the store, so what is returned is the stored certificate
+    # with its key, whichever PowerShell made it.
+    Get-Item -LiteralPath (Join-Path $Store $made.Thumbprint)
+}
+
+# Removes one certificate from a store of this account, and with -WithKey its
+# private key from Windows' key store too. Nothing happens when the store does
+# not hold it. For the Trusted Root store Windows asks the person first.
+function Remove-RelayCertificate {
+    param([Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$Thumbprint,
+          [Parameter(Mandatory)][string]$Store,
+          [switch]$WithKey)
+    $path = Join-Path $Store $Thumbprint
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    if ($WithKey -and (Get-Item -LiteralPath $path).HasPrivateKey) { Remove-Item -LiteralPath $path -DeleteKey }
+    else { Remove-Item -LiteralPath $path }
+    if (Test-Path -LiteralPath $path) { throw "Windows kept the certificate in $Store." }
+}
+
+# The length octets of a DER value.
+function Get-RelayDerLength {
+    param([Parameter(Mandatory)][int]$Length)
+    if ($Length -lt 128) { return ,[byte[]]@($Length) }
+    if ($Length -lt 256) { return ,[byte[]]@(0x81, $Length) }
+    return ,[byte[]]@(0x82, ($Length -shr 8), ($Length -band 0xFF))
+}
+# The one name limit the relay's top certificate may carry, as the bytes of the
+# extension: names under the domain are permitted, and every IP address, v4 and
+# v6, is excluded. Whatever else an extension said would be a different limit,
+# so the certificate's own bytes are compared with these and not interpreted.
+function Get-RelayNameLimitDer {
+    param([Parameter(Mandatory)][string]$Domain)
+    $name = [Text.Encoding]::ASCII.GetBytes($Domain.ToLower())
+    $dns = [byte[]](@(0x82) + (Get-RelayDerLength $name.Length) + $name)
+    $subtree = [byte[]](@(0x30) + (Get-RelayDerLength $dns.Length) + $dns)
+    $permitted = [byte[]](@(0xA0) + (Get-RelayDerLength $subtree.Length) + $subtree)
+    $v4 = [byte[]](@(0x30, 0x0A, 0x87, 0x08) + (New-Object byte[] 8))
+    $v6 = [byte[]](@(0x30, 0x22, 0x87, 0x20) + (New-Object byte[] 32))
+    $excluded = [byte[]](@(0xA1) + (Get-RelayDerLength ($v4.Length + $v6.Length)) + $v4 + $v6)
+    return ,[byte[]](@(0x30) + (Get-RelayDerLength ($permitted.Length + $excluded.Length)) + $permitted + $excluded)
+}
+
+# What is wrong with the relay's top certificate as something for this account
+# to trust: a list, empty when nothing is. Trusting it lets whoever holds the
+# key under it answer this account's browsers, so its limits are read from the
+# certificate itself and not taken on the word of the script that made it. It
+# has to be an authority for server certificates and nothing else, with one
+# authority below it at most, for names under the domain and no others, for
+# two years at most, with the kind of key the relay makes.
+function Test-RelayRoot {
+    param([Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+          [Parameter(Mandatory)][string]$Domain)
+    $d = $Domain.ToLower()
+    $wrong = @()
+    $cn = $Certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ($cn -notmatch ('^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8} \(' + [regex]::Escape($d) + '\)$')) {
+        $wrong += "it is named '$cn', which is not the relay's name for $d"
+    }
+    if ([BitConverter]::ToString($Certificate.SubjectName.RawData) -ne [BitConverter]::ToString($Certificate.IssuerName.RawData)) {
+        $wrong += 'it was issued by another certificate'
+    }
+    $now = Get-Date
+    if ($Certificate.NotBefore -gt $now.AddMinutes(10) -or $Certificate.NotAfter -le $now) { $wrong += 'it is not valid today' }
+    if (($Certificate.NotAfter - $Certificate.NotBefore).TotalDays -gt 732) { $wrong += 'it is valid for more than two years' }
+    $ext = @{}
+    foreach ($e in $Certificate.Extensions) { $ext[$e.Oid.Value] = $e }
+    $basic = $ext['2.5.29.19']
+    if (-not ($basic -is [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] -and $basic.Critical -and
+              $basic.CertificateAuthority -and $basic.HasPathLengthConstraint -and $basic.PathLengthConstraint -eq 1)) {
+        $wrong += 'it is not an authority with one authority below it at most'
+    }
+    $usage = $ext['2.5.29.15']
+    if (-not ($usage -is [Security.Cryptography.X509Certificates.X509KeyUsageExtension] -and $usage.Critical -and
+              $usage.KeyUsages -eq [Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign)) {
+        $wrong += 'its key may do something other than sign certificates'
+    }
+    $purposes = @()
+    $extended = $ext['2.5.29.37']
+    if ($extended -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+        $purposes = @($extended.EnhancedKeyUsages | ForEach-Object { $_.Value })
+    }
+    if (-not ($purposes.Count -eq 1 -and $purposes[0] -eq '1.3.6.1.5.5.7.3.1')) {
+        $wrong += 'it is not limited to server certificates'
+    }
+    $limit = $ext['2.5.29.30']
+    if (-not ($limit -and $limit.Critical -and
+              [BitConverter]::ToString($limit.RawData) -eq [BitConverter]::ToString((Get-RelayNameLimitDer $d)))) {
+        $wrong += "it is not limited to names under $d"
+    }
+    # The relay makes one kind of key and signs with one hash. A certificate
+    # with any other did not come from it, and a weak one would let somebody
+    # work out the key that this account is about to believe. The first number
+    # is the name for an elliptic-curve key, the bytes are the curve P-256, and
+    # the second number is ECDSA with SHA-256.
+    $key = $Certificate.PublicKey
+    if (-not ($key.Oid.Value -eq '1.2.840.10045.2.1' -and $key.EncodedParameters -and
+              [BitConverter]::ToString($key.EncodedParameters.RawData) -eq '06-08-2A-86-48-CE-3D-03-01-07')) {
+        $wrong += 'its key is not an elliptic-curve key on P-256'
+    }
+    if ($Certificate.SignatureAlgorithm.Value -ne '1.2.840.10045.4.3.2') {
+        $wrong += 'it is not signed with ECDSA and SHA-256'
+    }
+    $wrong
+}
+
+# Adds the relay's top certificate to a certificate store of this account and
+# says whether this call added it. For the Trusted Root store Windows asks the
+# person first, in a dialog of its own that shows the thumbprint. "No" there, or
+# a session that cannot show the dialog, is an error here and nothing is added.
+function Add-RelayRootToStore {
+    param([Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+          [string]$Store = 'Cert:\CurrentUser\Root')
+    if (Test-RelayRootTrusted -Thumbprint $Certificate.Thumbprint -Store $Store) { return $false }
+    $at = Get-Item -LiteralPath $Store
+    $open = New-Object Security.Cryptography.X509Certificates.X509Store($at.Name, $at.Location)
+    $open.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try { $open.Add($Certificate) } finally { $open.Close() }
+    if (-not (Test-RelayRootTrusted -Thumbprint $Certificate.Thumbprint -Store $Store)) {
+        throw "Windows did not keep the certificate in $Store."
+    }
+    $true
+}
+function Test-RelayRootTrusted {
+    param([Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$Thumbprint,
+          [string]$Store = 'Cert:\CurrentUser\Root')
+    Test-Path -LiteralPath (Join-Path $Store $Thumbprint)
+}
+
+# This kit's top certificates among this account's trusted roots, known by
+# their name: those for one domain or, with no domain given, all of them, but
+# for the one in -Except. The key of such a certificate was never kept, and the
+# key below it is replaced whenever the certificate is, so an earlier one
+# vouches for nothing any more and is removed to keep the store to what is in
+# use.
+function Get-RelayRoots {
+    param([string]$Domain = '',
+          [string]$Except = '',
+          [string]$Store = 'Cert:\CurrentUser\Root')
+    $for = if ($Domain) { [regex]::Escape($Domain.ToLower()) } else { '[a-z0-9.-]+' }
+    $named = '^' + [regex]::Escape((Get-RelayNames).RootCn) + ' [0-9a-f]{8} \(' + $for + '\)$'
+    @(Get-ChildItem -LiteralPath $Store | Where-Object {
+        $_.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -match $named -and
+        $_.Thumbprint -ne $Except })
+}
+
+# Whether this run has a desktop for Windows to put its question on: a person's
+# own session, and not SYSTEM or a service.
+function Test-RelayDesktop {
+    -not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and [Environment]::UserInteractive
+}
+# wslg.exe, which starts a program inside WSL without a window, or $null where
+# this WSL has none. It comes with WSL from the Microsoft Store.
+function Get-RelayLauncher {
+    $at = Join-Path $env:ProgramFiles 'WSL\wslg.exe'
+    if (Test-Path -LiteralPath $at) { $at } else { $null }
+}
+
+# The account whose desktop this PowerShell is on, which is the owner of the
+# shell in this session, or $null when that cannot be told. It differs from the
+# account this script runs as when PowerShell was elevated with somebody else's
+# password.
+function Get-RelayDesktopOwner {
+    try {
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $shell = @(Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe' AND SessionId = $session" -ErrorAction Stop)
+        if ($shell.Count -eq 0) { return $null }
+        $sid = [string](Invoke-CimMethod -InputObject $shell[0] -MethodName GetOwnerSid -ErrorAction Stop).Sid
+        if (-not $sid) { return $null }
+        $name = $sid
+        try { $name = (New-Object Security.Principal.SecurityIdentifier($sid)).Translate([Security.Principal.NTAccount]).Value } catch { }
+        [pscustomobject]@{ Sid = $sid; Name = $name }
+    } catch { $null }
+}
+
+# The keep-alive task is named for the account, so each person on a shared PC
+# has their own and removes only their own.
+function Get-RelayTaskName {
+    (Get-RelayNames).Task + ' (' + ($env:USERNAME -replace '[^A-Za-z0-9._ -]', '_') + ')'
+}
+# WSL stops a distribution once nothing that Windows started in it is running,
+# and services inside it do not count. So one idle process is started in it at
+# logon, without a window, and looked for again every five minutes: after a
+# `wsl --shutdown` the relay is back within that time. The task runs as this
+# person, with no more rights than they have, and only while they are logged on.
+function Register-RelayKeepAlive {
+    param([Parameter(Mandatory)][string]$Distro,
+          [Parameter(Mandatory)][string]$Launcher)
+    $name = Get-RelayTaskName
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute $Launcher -Argument "-d $Distro -- sleep infinity"
+    $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $me
+    $again = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
+    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger @($atLogon, $again) -Settings $settings `
+        -Principal $principal -Force `
+        -Description 'Keeps WSL running while you are logged on, so that the Kerberos browser relay (mcp-krb) can answer your browsers. The kit''s uninstall.ps1 removes it.' | Out-Null
+    Start-ScheduledTask -TaskName $name
+    $name
+}
+function Get-RelayKeepAlive {
+    param([string]$Name = (Get-RelayTaskName))
+    Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -eq '\' } | Select-Object -First 1
+}
+function Unregister-RelayKeepAlive {
+    param([string]$Name = (Get-RelayTaskName))
+    if (-not (Get-RelayKeepAlive -Name $Name)) { return $false }
+    Stop-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false
+    $true
+}
+
+# Asks the relay, as a browser of this account would reach it, whether it serves
+# the caller. The question is `OPTIONS *` inside a tunnel for a host under the
+# domain: the relay answers that itself and sends it nowhere, and every answer
+# of the relay's own says so in its Server line. Result is one of
+#   served     the relay answered 200: it knows the certificate that was shown
+#   refused    the relay answered 403: no certificate was shown, or not its own
+#   silent     nothing answers on the port from Windows
+#   untrusted  the secure connection failed, which is what happens while this
+#              account does not trust the relay's certificate for that name
+#   foreign    something answered that is not the relay: the host itself, which
+#              the relay hands a tunnel to unread when WSL does not trust the
+#              host's certificate, or another program on the port
+# The relay's certificate is checked the way Windows checks any server's, by
+# -Validation when one is given and by Windows' own rules for this account
+# otherwise, so 'served' also means the browsers will accept the relay.
+function Test-BrowserRelay {
+    param([Parameter(Mandatory)][int]$Port,
+          [Parameter(Mandatory)][string]$HostName,
+          [Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+          [Net.Security.RemoteCertificateValidationCallback]$Validation)
+    $say = { param($result, $detail) [pscustomobject]@{ Result = $result; Detail = $detail } }
+    $readHead = {
+        param($stream)
+        $bytes = New-Object Collections.Generic.List[byte]
+        while ($bytes.Count -lt 8192) {
+            $b = $stream.ReadByte()
+            if ($b -lt 0) { break }
+            $bytes.Add([byte]$b)
+            $c = $bytes.Count
+            if ($c -ge 4 -and $bytes[$c - 4] -eq 13 -and $bytes[$c - 3] -eq 10 -and $bytes[$c - 2] -eq 13 -and $bytes[$c - 1] -eq 10) { break }
+        }
+        [Text.Encoding]::ASCII.GetString($bytes.ToArray())
+    }
+    $tcp = New-Object Net.Sockets.TcpClient
+    try {
+        try {
+            $pending = $tcp.BeginConnect('127.0.0.1', $Port, $null, $null)
+            if (-not $pending.AsyncWaitHandle.WaitOne(3000)) {
+                return & $say 'silent' "nothing answered on 127.0.0.1:$Port within three seconds"
+            }
+            $tcp.EndConnect($pending)
+        } catch { return & $say 'silent' "nothing listens on 127.0.0.1:$Port" }
+        $tcp.ReceiveTimeout = 15000
+        $tcp.SendTimeout = 15000
+        $net = $tcp.GetStream()
+        try {
+            $ask = [Text.Encoding]::ASCII.GetBytes("CONNECT ${HostName}:443 HTTP/1.1`r`nHost: ${HostName}:443`r`n`r`n")
+            $net.Write($ask, 0, $ask.Length)
+            $head = & $readHead $net
+        } catch { return & $say 'silent' "127.0.0.1:$Port closed without an answer" }
+        if (-not $head) { return & $say 'silent' "127.0.0.1:$Port closed without an answer" }
+        if ($head -notmatch '^HTTP/1\.[01] 200[ \r]') {
+            return & $say 'foreign' ('the port answered the request for a tunnel with: ' + ($head -split "`r`n")[0])
+        }
+        if ($Validation) { $tls = New-Object Net.Security.SslStream($net, $false, $Validation) }
+        else { $tls = New-Object Net.Security.SslStream($net, $false) }
+        try {
+            $shown = New-Object Security.Cryptography.X509Certificates.X509CertificateCollection
+            if ($Certificate) { [void]$shown.Add($Certificate) }
+            try {
+                $tls.AuthenticateAsClient($HostName, $shown, [Security.Authentication.SslProtocols]::Tls12, $false)
+            } catch {
+                $e = $_.Exception
+                while ($e.InnerException) { $e = $e.InnerException }
+                return & $say 'untrusted' $e.Message
+            }
+            try {
+                $ask = [Text.Encoding]::ASCII.GetBytes("OPTIONS * HTTP/1.1`r`nHost: $HostName`r`nConnection: close`r`n`r`n")
+                $tls.Write($ask, 0, $ask.Length)
+                $tls.Flush()
+                $head = & $readHead $tls
+            } catch { return & $say 'foreign' 'the tunnel closed without an answer' }
+        } finally { $tls.Dispose() }
+        $lines = @($head -split "`r`n")
+        if (@($lines | Where-Object { $_ -match '^Server:\s*mcp-krb-bridge\s*$' }).Count -eq 0) {
+            return & $say 'foreign' ("$HostName answered for itself: " + $lines[0])
+        }
+        if ($lines[0] -match '^HTTP/1\.1 200 ') { return & $say 'served' $lines[0] }
+        if ($lines[0] -match '^HTTP/1\.1 403 ') { return & $say 'refused' $lines[0] }
+        return & $say 'foreign' ('the relay answered: ' + $lines[0])
+    } finally { $tcp.Close() }
+}
+
+function Remove-RelayEmptyKey {
+    param([Parameter(Mandatory)][string]$Key)
+    $read = Read-RelayKey $Key
+    if ($read -and $read.Values.Count -eq 0 -and $read.SubKeys -eq 0) { Remove-Item -LiteralPath $Key }
+}
+
+# Takes this kit's values out of the browsers' policies, and a key with them
+# when that leaves the key empty. A value that is not this kit's is not touched,
+# and neither is a key that held none of them. Returns the browsers that had
+# any. With -ListOnly it changes nothing and only returns them.
+function Remove-RelayBrowserPolicies {
+    param([string]$PolicyRoot = 'HKCU:\Software\Policies',
+          [switch]$ListOnly)
+    $n = Get-RelayNames
+    $prefix = Get-RelayPacPrefix
+    $root = $PolicyRoot.TrimEnd('\')
+    $had = @()
+    foreach ($browser in @($n.Chromium.Keys)) {
+        $key = Join-Path $root $n.Chromium[$browser]
+        $read = Read-RelayKey $key
+        if (-not $read) { continue }
+        $mine = @()
+        if ($read.Values.ContainsKey('ProxySettings') -and ([string]$read.Values['ProxySettings']).Contains($prefix)) {
+            $mine += , @($key, 'ProxySettings')
+        }
+        $list = Join-Path $key 'AutoSelectCertificateForUrls'
+        $entries = Read-RelayKey $list
+        if ($entries) {
+            foreach ($name in @($entries.Values.Keys)) {
+                if ([string]$entries.Values[$name] -like ('*' + $n.ClientCn + ' *')) { $mine += , @($list, $name) }
+            }
+        }
+        if ($mine.Count -eq 0) { continue }
+        $had += $browser
+        if ($ListOnly) { continue }
+        foreach ($value in $mine) { Remove-ItemProperty -LiteralPath $value[0] -Name $value[1] }
+        Remove-RelayEmptyKey $list
+        Remove-RelayEmptyKey $key
+        $vendor = Split-Path $key -Parent
+        if ($vendor -ne $root) { Remove-RelayEmptyKey $vendor }
+    }
+    $key = Join-Path $root ($n.Firefox + '\Proxy')
+    $read = Read-RelayKey $key
+    if ($read -and ([string]$read.Values['AutoConfigURL']).StartsWith($prefix)) {
+        $had += 'Firefox'
+        if (-not $ListOnly) {
+            Remove-ItemProperty -LiteralPath $key -Name 'AutoConfigURL'
+            if ($read.Values['Mode'] -eq 'autoConfig') { Remove-ItemProperty -LiteralPath $key -Name 'Mode' }
+            Remove-RelayEmptyKey $key
+            Remove-RelayEmptyKey (Join-Path $root $n.Firefox)
+            Remove-RelayEmptyKey (Split-Path (Join-Path $root $n.Firefox) -Parent)
+        }
+    }
+    $had
+}
+
+# Points this account's browsers at the relay and names the certificate to show
+# it. Written for every browser the kit knows, installed or not, so that one
+# installed later works without another run; a browser that is not there never
+# reads its key. Returns, for each, whether it was set and anything to tell the
+# person about it.
+#
+# The browsers show "managed by your organization" from then on. That label is
+# these values and nothing else: the proxy rule, which also fixes the proxy
+# setting in the browser's own pages, and the rule that the relay is shown this
+# account's certificate without a question each time. Firefox has no such rule
+# short of showing a certificate to every site that asks, so it is left to ask
+# once per site.
+function Set-RelayBrowserPolicies {
+    param([Parameter(Mandatory)][string]$Domain,
+          [Parameter(Mandatory)][int]$Port,
+          [Parameter(Mandatory)][string]$ClientCn,
+          [string]$PolicyRoot = 'HKCU:\Software\Policies',
+          [string]$MachineRoot = 'HKLM:\Software\Policies')
+    $n = Get-RelayNames
+    $d = $Domain.ToLower()
+    $root = $PolicyRoot.TrimEnd('\')
+    $pac = Get-RelayPacUrl -Domain $d -Port $Port
+    $proxy = [ordered]@{ ProxyMode = 'pac_script'; ProxyPacUrl = $pac } | ConvertTo-Json -Compress
+    $pick = [ordered]@{
+        pattern = "https://[*.]$d"
+        filter  = [ordered]@{ ISSUER = [ordered]@{ CN = $ClientCn }; SUBJECT = [ordered]@{ CN = $ClientCn } }
+    } | ConvertTo-Json -Compress -Depth 5
+    $report = @()
+    foreach ($browser in @($n.Chromium.Keys)) {
+        if ((Get-RelayPolicyState -Browser $browser -PolicyRoot $root -MachineRoot $MachineRoot) -eq 'other') {
+            $report += [pscustomobject]@{ Browser = $browser; Set = $false; Note = 'has a proxy policy that is not this kit''s and was left as it is' }
+            continue
+        }
+        $key = Join-Path $root $n.Chromium[$browser]
+        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        New-ItemProperty -LiteralPath $key -Name 'ProxySettings' -PropertyType String -Value $proxy -Force | Out-Null
+        $list = Join-Path $key 'AutoSelectCertificateForUrls'
+        if (-not (Test-Path -LiteralPath $list)) { New-Item -Path $list -Force | Out-Null }
+        # The list is numbered values. An entry of this kit's from an earlier
+        # run is taken out, and the new one goes after the highest number left.
+        $next = 1
+        $entries = Read-RelayKey $list
+        foreach ($name in @($entries.Values.Keys)) {
+            if ([string]$entries.Values[$name] -like ('*' + $n.ClientCn + ' *')) { Remove-ItemProperty -LiteralPath $list -Name $name }
+            elseif ($name -match '^\d+$' -and [int]$name -ge $next) { $next = [int]$name + 1 }
+        }
+        New-ItemProperty -LiteralPath $list -Name ([string]$next) -PropertyType String -Value $pick -Force | Out-Null
+        $note = ''
+        if (Read-RelayKey (Join-Path (Join-Path $MachineRoot $n.Chromium[$browser]) 'AutoSelectCertificateForUrls')) {
+            $note = 'a machine-wide policy lists the certificates to show, so this browser will ask which one to use for the relay'
+        }
+        $report += [pscustomobject]@{ Browser = $browser; Set = $true; Note = $note }
+    }
+    if ((Get-RelayPolicyState -Browser 'Firefox' -PolicyRoot $root -MachineRoot $MachineRoot) -eq 'other') {
+        $report += [pscustomobject]@{ Browser = 'Firefox'; Set = $false; Note = 'has a proxy policy that is not this kit''s and was left as it is' }
+    } else {
+        $key = Join-Path $root ($n.Firefox + '\Proxy')
+        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        New-ItemProperty -LiteralPath $key -Name 'Mode' -PropertyType String -Value 'autoConfig' -Force | Out-Null
+        New-ItemProperty -LiteralPath $key -Name 'AutoConfigURL' -PropertyType String -Value $pac -Force | Out-Null
+        $report += [pscustomobject]@{ Browser = 'Firefox'; Set = $true; Note = '' }
+    }
+    $report
+}
+
+# The whole step. Returns what it did: State 'on' with the particulars, or State
+# 'unavailable' with the reason, in which case nothing was changed. A failure
+# after the first change is thrown, once the browsers' policies, the task and
+# the relay's unit have been taken away again.
+function Install-BrowserRelay {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Domain,
+          [Parameter(Mandatory)][AllowEmptyString()][string]$Distro)
+    $d = $Domain.ToLower()
+    $kit = '/opt/mcp-krb/install-browser-relay.sh'
+    $no = { param($why) [pscustomobject]@{ State = 'unavailable'; Why = $why } }
+
+    # -- what has to hold before anything is changed --------------------------
+    # All of it only reads. Whatever goes wrong in here leaves the workstation,
+    # and a relay that an earlier run set up, exactly as they were.
+    $port = 0
+    try {
+        if (-not (Test-RelayDomain $d)) {
+            return & $no "-Domain ('$Domain') is one label. The relay's certificate vouches for every name under its domain, so it is made for a domain of two labels or more"
+        }
+        if ($Distro -notmatch '^[A-Za-z0-9._-]+$') {
+            return & $no "the name of the WSL distribution ('$Distro') is not one this step can put on a command line"
+        }
+        if (-not (Test-RelayDesktop)) {
+            return & $no 'this run has no desktop. The relay is set up for one person, and Windows puts a question to that person on the way, so run setup.ps1 in their own session'
+        }
+        # Elevating with another account's password runs this script as that
+        # account, and everything below is kept per account.
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $desk = Get-RelayDesktopOwner
+        if ($desk -and $desk.Sid -ne $me.User.Value) {
+            return & $no "this PowerShell runs as $($me.Name) and the desktop belongs to $($desk.Name). What the relay needs is kept per account, so run setup.ps1 as the person who uses the browsers"
+        }
+        if (-not (Test-Admin)) {
+            return & $no 'the browsers are pointed at the relay by policy, and Windows lets only an elevated PowerShell write one. Run setup.ps1 from PowerShell opened as Administrator, as the person who uses the browsers'
+        }
+        $launcher = Get-RelayLauncher
+        if (-not $launcher) {
+            return & $no "this WSL has no wslg.exe (under $env:ProgramFiles\WSL). It is what keeps WSL running without a window, and it comes with the current WSL: run 'wsl --update', then setup.ps1 again"
+        }
+        $proxy = Get-RelayWindowsProxy
+        if ($proxy) {
+            return & $no "Windows sends this account's traffic through $proxy. A browser that is given the relay's proxy rule stops using Windows' own setting, so the browsers were left as they are"
+        }
+        $status = @(Invoke-WslScript -Distro $Distro -Script "[ -x $kit ] || { echo RELAY-NOT-INSTALLED; exit 0; }`n$kit --status`n")
+        if ($status -contains 'RELAY-NOT-INSTALLED') {
+            return & $no 'it comes with the MCP bridge, and this workstation has none (-McpUrl and -BaseUrl install it)'
+        }
+        # A relay that was set up before keeps its port while the port can
+        # still be had, so the rule the browsers were given stays true. A relay
+        # that is running holds the port itself, and is not asked to prove it.
+        $listed = @($status | Where-Object { $_ -match '^PORT=\d{4,5}$' })
+        if ($listed.Count -gt 0) {
+            $was = [int]$listed[0].Substring(5)
+            if ($status -contains 'UNIT=active' -or (Test-RelayPortFree $was)) { $port = $was }
+        }
+    } catch {
+        return & $no "what it needs could not be looked at ($($_.Exception.Message))"
+    }
+
+    # -- from here on things change, and a failure undoes what points at it ---
+    try {
+        $have = Get-RelayClientCertificate
+        $client = $have.Keep
+        if (-not $client) { $client = New-RelayClientCertificate }
+        foreach ($old in $have.All) {
+            if ($old.Thumbprint -eq $client.Thumbprint) { continue }
+            Remove-RelayCertificate -Thumbprint $old.Thumbprint -Store 'Cert:\CurrentUser\CA'
+            Remove-RelayCertificate -Thumbprint $old.Thumbprint -Store 'Cert:\CurrentUser\My' -WithKey
+        }
+        $clientCn = $client.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        $clientPem = ConvertTo-RelayPem $client
+        Say "browser relay: this account's certificate for it is `"$clientCn`" (until $($client.NotAfter.ToString('yyyy-MM-dd')))"
+
+        # Before the relay is started, so that WSL cannot stop under it.
+        $task = Register-RelayKeepAlive -Distro $Distro -Launcher $launcher
+        Say "browser relay: scheduled task `"$task`" keeps WSL running while you are logged on"
+
+        $init = $null
+        $tried = @()
+        $said = @()
+        for ($round = 0; $round -lt 3 -and -not $init; $round++) {
+            if (-not $port) { $port = Get-RelayPort -Avoid $tried }
+            $tried += $port
+            $out = @(Invoke-WslScript -Distro $Distro -Script (Get-RelaySetupScript -Kit $kit -Port $port -Domain $d -ClientPem $clientPem))
+            $said = @($out | Where-Object { $_ -and $_ -notlike 'INIT=*' -and $_ -notlike 'UNIT=*' -and $_ -notlike 'RELAY-*' })
+            $told = @($out | Where-Object { $_ -like 'INIT=*' })
+            if ($out -contains 'UNIT=active' -and $told.Count -eq 1) {
+                $init = $told[0].Substring(5) | ConvertFrom-Json
+            } elseif ($out -contains 'UNIT=down') {
+                # It could not have that port inside WSL. Another one, then.
+                $port = 0
+            } else {
+                throw "it could not be set up inside WSL. $($said -join ' ')"
+            }
+        }
+        if (-not $init) {
+            throw "it did not stay up inside WSL on any of the ports tried ($($tried -join ', ')). $($said -join ' ')"
+        }
+        if ([string]$init.client_sha256 -ne (Get-RelaySha256 $client.RawData)) {
+            throw 'the relay inside WSL holds another certificate than the one this account has'
+        }
+        Say "browser relay: running inside WSL ($Distro) on port $port"
+
+        $root = ConvertFrom-RelayPem ([string]$init.root_pem)
+        $wrong = @(Test-RelayRoot -Certificate $root -Domain $d)
+        if ($wrong.Count -gt 0) {
+            throw "its top certificate is not one to trust: $($wrong -join '; '). Nothing was added to Windows' trusted roots"
+        }
+        if (-not (Test-RelayRootTrusted -Thumbprint $root.Thumbprint)) {
+            Say 'browser relay: Windows now asks whether to trust the relay''s certificate, for this account only.'
+            Say "  It vouches for names under $d and for nothing else, until $($root.NotAfter.ToString('yyyy-MM-dd'))."
+            Say "  Its thumbprint (sha1) is $($root.Thumbprint). Answer Yes if the dialog shows the same."
+        }
+        try { [void](Add-RelayRootToStore -Certificate $root) }
+        catch {
+            throw "Windows did not add its certificate to this account's trusted roots: the question was answered No, or this session cannot show it ($($_.Exception.Message))"
+        }
+        foreach ($stale in @(Get-RelayRoots -Domain $d -Except $root.Thumbprint)) {
+            try {
+                Remove-RelayCertificate -Thumbprint $stale.Thumbprint -Store 'Cert:\CurrentUser\Root'
+                Say "browser relay: removed its earlier certificate ($($stale.Thumbprint)) from this account's trusted roots"
+            } catch {
+                Warn "browser relay: an earlier certificate of its own ($($stale.Thumbprint)) is still among this account's trusted roots."
+                Warn '  Its key no longer exists, so it vouches for nothing. certmgr.msc removes it.'
+            }
+        }
+
+        # The relay is asked about a name that no host has. It answers the
+        # question itself, so no host of the realm takes part in the check. WSL
+        # takes a moment to carry a new port over to Windows, and Windows a
+        # moment to act on a new root, so those two answers are asked for again.
+        $about = "relay-check.$d"
+        $asked = $null
+        for ($i = 0; $i -lt 8; $i++) {
+            $asked = Test-BrowserRelay -Port $port -HostName $about -Certificate $client
+            if ($asked.Result -ne 'silent' -and $asked.Result -ne 'untrusted') { break }
+            Start-Sleep -Seconds 1
+        }
+        switch ($asked.Result) {
+            'served'    { }
+            'silent'    { throw "it runs inside WSL, but from Windows $($asked.Detail). WSL carries a port over to Windows unless localhostForwarding is switched off in .wslconfig" }
+            'untrusted' { throw "the secure connection to it failed from Windows ($($asked.Detail)). Windows has to accept its certificate for names under $d, and it has to accept this account's" }
+            'refused'   { throw 'it did not recognise this account''s certificate' }
+            default     { throw "something other than the relay answers on port $port ($($asked.Detail))" }
+        }
+        $stranger = Test-BrowserRelay -Port $port -HostName $about
+        if ($stranger.Result -ne 'refused') {
+            throw "it did not refuse a caller that showed no certificate ($($stranger.Result): $($stranger.Detail)). It has to serve this account alone"
+        }
+        Say 'browser relay: it answers this account, and refuses a caller without the certificate'
+
+        $browsers = @(Set-RelayBrowserPolicies -Domain $d -Port $port -ClientCn $clientCn)
+        [pscustomobject]@{
+            State = 'on'; Account = $me.Name; Domain = $d; Port = $port; Task = $task
+            Root = $root.Thumbprint; Client = $client.Thumbprint; ClientCn = $clientCn; Browsers = $browsers
+        }
+    } catch {
+        $why = $_.Exception.Message
+        try { [void](Remove-RelayBrowserPolicies) } catch { }
+        try { [void](Invoke-WslScript -Distro $Distro -Script "$kit --stop`n") } catch { }
+        try { [void](Unregister-RelayKeepAlive) } catch { }
+        throw $why
+    }
+}
+
+$relayOn = $false
+if ($SkipBrowserRelay) {
+    Say 'browser relay: skipped (-SkipBrowserRelay). A relay that an earlier run set up is left as it is.'
+} else {
+    $relayDistro = if ($Manifest.wsl_distro) { $Manifest.wsl_distro } elseif ($distros.Count -gt 0) { $distros[0] } else { $WslDistro }
+    try {
+        $relay = @(Install-BrowserRelay -Domain $Domain -Distro ([string]$relayDistro))[-1]
+        if ($relay.State -eq 'on') {
+            $relayOn = $true
+            $with = @($relay.Browsers | Where-Object { $_.Set } | ForEach-Object { $_.Browser })
+            $Manifest.browser_relay = @{
+                domain            = $relay.Domain
+                port              = $relay.Port
+                wsl_distro        = [string]$relayDistro
+                task              = $relay.Task
+                root_thumbprint   = $relay.Root
+                client_thumbprint = $relay.Client
+                browsers          = $with
+            }
+            foreach ($b in @($relay.Browsers | Where-Object { -not $_.Set })) { Warn "browser relay: $($b.Browser) $($b.Note)." }
+            foreach ($b in @($relay.Browsers | Where-Object { $_.Set -and $_.Note })) { Warn "browser relay: $($b.Browser): $($b.Note)." }
+            if ($with.Count -gt 0) {
+                Say "browser relay: on for the Windows account $($relay.Account). Policies written for $($with -join ', ')."
+            } else {
+                Warn 'browser relay: it runs, but every browser has a proxy policy of its own, so none was pointed at it.'
+            }
+        } else {
+            Say "browser relay: not set up, and nothing was changed for it: $($relay.Why)."
+            $still = @(Remove-RelayBrowserPolicies -ListOnly)
+            if ($still.Count -gt 0) {
+                Warn "browser relay: the policies an earlier run wrote for $($still -join ', ') are still in place. uninstall.ps1 -BrowserRelayOnly -Yes removes them."
+            }
+        }
+    } catch {
+        $Manifest.browser_relay = $null
+        Warn "browser relay: NOT set up: $($_.Exception.Message)."
+        Warn '  No browser is pointed at it, and its unit and the keep-alive task are gone again. Still in place for'
+        Warn '  the next run: this account''s certificate for it, its certificates inside WSL and, if Windows was'
+        Warn '  told Yes, its entry among this account''s trusted roots. uninstall.ps1 -BrowserRelayOnly -Yes removes those.'
+    }
+}
+
 # Written last, once, so the manifest only ever describes a run that
 # completed; a throw anywhere above leaves the previous manifest as it was.
 $manifestPath = Join-Path $binDir 'mcp-krb-manifest.json'
@@ -1406,4 +2375,21 @@ Say 'Your existing `ssh`, keys, host aliases and known_hosts are untouched.'
 Say 'Use `wslgit` for clone/fetch/pull/push; plain `git` still handles everything local.'
 if ($mcpDone) {
     Say 'MCP calls use the same ticket as SSH: if they start failing, run `wsl kinit -R`.'
+}
+Write-Host ''
+if ($relayOn) {
+    Say 'Browsers: close and open each browser once. Edge, Chrome, Firefox and their relatives then'
+    Say "sign in to https pages under $Domain with the ticket in WSL, for this Windows account."
+    Say 'What that costs while it is on: the browsers show "managed by your organization" and their'
+    Say 'proxy setting is fixed by policy, and WSL keeps running while you are logged on. Firefox'
+    Say 'asks once per site which certificate to show: pick the one named "mcp-krb browser relay'
+    Say 'client" and leave "Remember this decision" ticked.'
+    Say 'uninstall.ps1 -BrowserRelayOnly -Yes takes the relay away again and leaves the rest.'
+} elseif ($ffInWsl) {
+    Say 'Browsers: "Firefox (WSL)" in the Start menu signs in to Kerberos pages. A Windows browser'
+    Say 'holds no ticket and cannot.'
+} else {
+    Say 'Browsers: none on this PC signs in to Kerberos-only pages, because a Windows browser holds'
+    Say 'no ticket. The browser relay (it comes with -McpUrl and -BaseUrl) gives the Windows'
+    Say 'browsers a way, and -WslFirefox installs Firefox inside WSL.'
 }

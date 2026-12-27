@@ -220,10 +220,29 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
             say "would tear down the per-user reverse-bridge anchor for $SUDO_USER"
         fi
     fi
+    # The browser relay is per-user in the same way: its unit, and the
+    # certificates it answers browsers with, sit in that person's home. Only a
+    # workstation that setup.ps1 gave a relay has one, so this says nothing
+    # anywhere else.
+    _relay="$ROOT$APPROOT/install-browser-relay.sh"
+    _rhome="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)"
+    if [ -n "$_auid" ] && [ -x "$_relay" ] && [ -n "$_rhome" ] \
+            && { [ -f "$ROOT$_rhome/.config/systemd/user/mcp-krb-browser-relay.service" ] \
+                 || [ -d "$ROOT$_rhome/.config/mcp-krb/browser-relay" ]; }; then
+        if [ "$YES" = 1 ]; then
+            say "tearing down the per-user browser relay for $SUDO_USER"
+            sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/$_auid" \
+                "$_relay" --uninstall 2>/dev/null \
+                || say "  could not; run '$APPROOT/install-browser-relay.sh --uninstall' as $SUDO_USER"
+        else
+            say "would tear down the per-user browser relay for $SUDO_USER"
+        fi
+    fi
 else
     say "note: if you set up the reverse-bridge anchor, run"
     say "  '$APPROOT/install-anchor.sh --uninstall' as yourself; it is a per-user"
-    say "  service this root uninstall cannot see."
+    say "  service this root uninstall cannot see. The same goes for a browser"
+    say "  relay: '$APPROOT/install-browser-relay.sh --uninstall'."
 fi
 
 # 2. Files the manifest says an installer created, except the kit tree's own

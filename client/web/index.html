@@ -361,10 +361,28 @@ krb-fetch &lt;url&gt; -o C:\path\file        # fetch from a Kerberized service (
     Windows' store alone. <code>setup.ps1</code> records the CA it adds there, so the uninstall
     takes out the kit's CA and leaves one that was trusted before.</p>
 
-    <p class="note">It also installs Firefox inside WSL. That is not a preference: Windows holds
-    no Kerberos ticket, so a Windows browser can never answer a <code>Negotiate</code> challenge
-    and will ask for your password forever. The one in WSL reads the same ticket your
-    <code>wslssh</code> does, and appears in the Start menu like any other app.</p>
+    <p class="note"><strong>Your browsers.</strong> Windows holds no Kerberos ticket, so a
+    Windows browser left to itself can never answer a <code>Negotiate</code> challenge and asks
+    for your password forever. The command above therefore also sets up the <em>browser
+    relay</em>: Edge, Chrome, Firefox and their relatives then open
+    <code>https://</code> pages under <code>__DOMAIN__</code> signed in, through a relay inside
+    WSL that uses the same ticket your <code>wslssh</code> does. The ticket never leaves WSL.
+    It is set up for your Windows account alone, so run the command yourself, in your own
+    session.</p>
+
+    <p class="note">On the way Windows asks once whether to trust the relay's certificate, for
+    your account only. The script prints the certificate's thumbprint first: answer Yes when
+    the dialog shows the same one. That certificate can vouch for names under
+    <code>__DOMAIN__</code> and for nothing else, and the script checks that itself before the
+    question is put. Afterwards close and open each browser once. Firefox then asks, once per
+    site, which certificate to show: choose <code>mcp-krb browser relay client</code> and leave
+    <em>Remember this decision</em> ticked.</p>
+
+    <p class="note">What that costs while it is on: each browser shows "managed by your
+    organization" and its proxy setting is fixed by policy, and WSL keeps running while you are
+    logged on. Where Windows itself uses a proxy the relay is not set up, and the script says
+    so. <code>.\uninstall.ps1 -BrowserRelayOnly -Yes</code> takes the relay away again and
+    leaves everything else; SECURITY.md&nbsp;[BR1] has the reasoning.</p>
 
     <p class="note">Getting a repository works the same way, through
     <code>wslgit</code>: <code>wslgit clone https://git.__DOMAIN__/&lt;org&gt;/&lt;repo&gt;.git</code>.
@@ -378,9 +396,11 @@ krb-fetch &lt;url&gt; -o C:\path\file        # fetch from a Kerberized service (
     not one.</p>
 
     <p class="note">Escape hatches, and not the normal path: <code>-SkipVSCode</code> leaves
-    editor settings alone, <code>-SkipMcp</code> installs SSH only, <code>-SkipFirefox</code>
-    leaves the browser out. All three are for machines that genuinely should not have those
-    pieces.</p>
+    editor settings alone, <code>-SkipMcp</code> installs SSH only,
+    <code>-SkipBrowserRelay</code> leaves the Windows browsers as they are. All three are for
+    machines that genuinely should not have those pieces. <code>-WslFirefox</code> adds a
+    Firefox inside WSL, which runs where the ticket is: the way to a Kerberos page on a
+    workstation that gets no relay.</p>
 
     <p class="note">The script downloads over TLS and that is the whole of the assurance: there
     is no signature and nothing to verify by hand. A host that serves these files and is
@@ -406,6 +426,11 @@ iwr -useb "$base/uninstall.ps1" -OutFile uninstall.ps1
     <p class="note">Apply it from PowerShell opened as Administrator: it takes the realm CA back
     out of Windows' trust store, which needs it, and <code>-Yes</code> refuses to start
     otherwise. A CA that was trusted before this kit arrived stays.</p>
+
+    <p class="note">The browser relay goes with the rest: the kit's values in your browsers'
+    policies, the scheduled task, and its certificates on both sides. A proxy policy that is
+    not the kit's is left alone. To take the relay away and keep everything else, pass
+    <code>-BrowserRelayOnly</code>.</p>
 
     <p class="note">The VS Code keys are the reason this script exists rather than a list of
     steps. <code>remote.SSH.path</code> goes back to its recorded prior value instead of being
