@@ -2388,7 +2388,7 @@ if ($relayOn) {
     Say 'What that costs while it is on: the browsers show "managed by your organization" and their'
     Say 'proxy setting is fixed by policy, and WSL keeps running while you are logged on. Firefox'
     Say 'asks once per site which certificate to show: pick the one named "mcp-krb browser relay'
-    Say 'client" and leave "Remember this decision" ticked.'
+    Say 'client" and set "Remember this decision" to "Permanently".'
     Say 'uninstall.ps1 -BrowserRelayOnly -Yes takes the relay away again and leaves the rest.'
 } elseif ($relayFailed) {
     # The warning stands above "Done." and the lines after it, where it is

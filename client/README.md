@@ -892,8 +892,9 @@ the port, and what has and has not been run on a real workstation.
 - WSL keeps running while you are logged on. After `wsl --shutdown` the task
   brings it back within five minutes.
 - Firefox asks once per site which certificate to show the relay. Choose the
-  one named `mcp-krb browser relay client` and leave "Remember this decision"
-  ticked. The Chromium family is told which one by policy and does not ask.
+  one named `mcp-krb browser relay client` and set "Remember this decision"
+  to "Permanently". The Chromium family is told which one by policy and does
+  not ask.
 - `setup.ps1` has to run from an elevated PowerShell, in the session of the
   person who uses the browsers.
 
@@ -930,6 +931,7 @@ gets, and `wslkinit` starts a relay that has stopped.
 |---|---|---|
 | a plain page saying the workstation could not make a Kerberos ticket | the ticket has run out | `wslkinit`, then load the page again |
 | a plain page saying this browser showed no certificate | the browser did not show the relay your account's certificate | in Firefox, choose `mcp-krb browser relay client` when asked; otherwise run `setup.ps1` again and restart the browser |
+| Firefox's page "Secure Connection Failed" with the error code `SSL_ERROR_UNKNOWN_CA_ALERT` | another certificate was chosen when Firefox asked. The relay refused it, and Firefox remembers the choice | in Firefox's settings open "Privacy and security", "Manage certificates", "Authentication Decisions" and delete the site's line, then load the page again and choose `mcp-krb browser relay client` |
 | the browser's own proxy error (`ERR_PROXY_CONNECTION_FAILED` in the Chromium family, "The proxy server is refusing connections" in Firefox), for realm pages only | the relay is not running | `wslkinit`; after `wsl --shutdown`, wait for the task or run it from Task Scheduler |
 | the browser's own certificate warning for one realm host | WSL does not trust that host's certificate, so the relay stepped aside and the browser met the certificate itself. No ticket was sent | fix the host's certificate |
 
