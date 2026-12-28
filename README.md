@@ -7,8 +7,8 @@
 
 > **Status: under heavy development.** Names, installer flags and file layouts
 > still change between commits, so read the log before upgrading a deployment.
-> Known rough edges, both on Windows workstations: the browser relay has been
-> run with real browsers only in an arrangement without its client certificate
+> Known rough edges, both on Windows workstations: the browser relay has run
+> on one workstation so far, with Edge, Chrome, Brave and Firefox
 > ([SECURITY.md [BR1]](SECURITY.md#br1-the-browser-relay-on-a-windows-workstation)
 > and its "Verified" section say what has and has not been run), and the Firefox
 > that `setup.ps1 -WslFirefox` installs inside WSL is not stable. The bridge,
