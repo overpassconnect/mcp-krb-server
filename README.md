@@ -7,9 +7,12 @@
 
 > **Status: under heavy development.** Names, installer flags and file layouts
 > still change between commits, so read the log before upgrading a deployment.
-> Known rough edge: the Firefox that `setup.ps1` installs inside WSL for Windows
-> workstations is not stable yet. The bridge, `wslssh`, `wslgit`, `krb-fetch` and
-> `krb-git` do not depend on it.
+> Known rough edges, both on Windows workstations: the browser relay has run
+> on one workstation so far, with Edge, Chrome, Brave and Firefox
+> ([SECURITY.md [BR1]](SECURITY.md#br1-the-browser-relay-on-a-windows-workstation)
+> and its "Verified" section say what has and has not been run), and the Firefox
+> that `setup.ps1 -WslFirefox` installs inside WSL is not stable. The bridge,
+> `wslssh`, `wslgit`, `krb-fetch` and `krb-git` depend on neither.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/authz-editor-dark.png">
@@ -31,7 +34,7 @@ put your tools in one site file that this repository never carries.
 | **The server** | a Kerberised MCP server on the official Python SDK, behind nginx. Every request is authenticated offline by SPNEGO against a keytab; every tool call is authorized deny-by-default by FreeIPA group; every decision is an audit line. Optional: a tool may act downstream as the caller (constrained delegation), and a browser editor for the policy (pictured) | one Linux host in the realm | `server/` |
 | **Its installer** | one script that creates the service account, venv, keytab, systemd unit, nginx vhost and certificate, then publishes the client kit; a read-only verifier that checks the result | the same host | `server/install/` |
 | **The client kit** | a stdio bridge that mints a fresh Negotiate token per request, the `mcp-krb` launcher an MCP client is pointed at, `krb-fetch` for byte-exact files, `krb-put` for sending files and folders and `krb-git` for git over Kerberos, and the reverse bridge: a shared dev host that holds no ticket uses your workstation's through a socket forwarded by `ssh -R` | every workstation and shared dev host | `client/bridge/` |
-| **Workstation provisioning** | `setup.sh` (Linux: enrol, then install), `setup.ps1` (Windows without domain join: WSL2, Kerberos ssh, VS Code Remote-SSH, a browser that can SSO, the bridge), `setup-macos.sh`, uninstallers driven by install manifests, and a provisioning web page the installer serves | workstations | `client/`, `client/web/` |
+| **Workstation provisioning** | `setup.sh` (Linux: enrol, then install), `setup.ps1` (Windows without domain join: WSL2, Kerberos ssh, VS Code Remote-SSH, the bridge, and the browser relay that signs the Windows browsers in), `setup-macos.sh`, uninstallers driven by install manifests, and a provisioning web page the installer serves | workstations | `client/`, `client/web/` |
 
 Your own tools go in one Python file, loaded through `MCP_SITE_TOOLS`, each
 declaring the groups that may call it. The page's site-specific sections go in
@@ -55,7 +58,8 @@ What that gives a team, concretely:
   server, fetching a file, and git clone, pull and push, all through a socket the
   workstation forwards. No credential is copied to the host.
 - A Windows workstation that is not domain-joined gets passwordless ssh, VS Code
-  Remote-SSH and single sign-on in a browser, through WSL2.
+  Remote-SSH and single sign-on in the browsers it already has, while the
+  ticket stays inside WSL2.
 
 What it assumes: FreeIPA (or another MIT Kerberos realm with an LDAP directory
 you can adapt the group lookup to), Linux hosts for the server and the shared
@@ -750,8 +754,9 @@ server/          # the MCP server (official SDK)
     mcp-server.service, nginx-mcp.nginx
 client/          # everything that runs on a workstation
   setup.sh           - Linux: enroll in FreeIPA, then install the MCP client
-  setup.ps1          - Windows: WSL2 Kerberos SSH, VS Code Remote-SSH, Firefox-in-WSL, MCP bridge
+  setup.ps1          - Windows: WSL2 Kerberos SSH, VS Code Remote-SSH, MCP bridge, browser relay
   install-bridge.sh         - install the client (downloaded over HTTPS, then run; never piped to a shell)
+  install-browser-relay.sh  - the browser relay's half inside WSL: its certificates and its per-user unit
   JsoncEdit.ps1      - helper used by setup.ps1 to edit JSONC config in place
   README.md          - provisioning a Linux or Windows workstation, end to end
   bridge/            # what install-bridge.sh installs on a workstation
@@ -764,6 +769,7 @@ client/          # everything that runs on a workstation
     examples/          - mcp.json, mcp.json.windows, managed-mcp.json
 tests/           # hermetic unit tests (fake gssapi, no KDC needed)
   run-tests.sh, python/
+  powershell/        - Pester tests for setup.ps1 and uninstall.ps1
 docs/            # the images this README shows; nothing here is installed anywhere
 ```
 

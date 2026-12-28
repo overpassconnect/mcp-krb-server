@@ -87,6 +87,10 @@ LAUNCH="mcp-krb"
 # on a shared host (it refuses to run as root and needs a ticket), so
 # installing it everywhere costs a file and simplifies the lifecycle.
 ANCHOR="install-anchor.sh"
+# The browser relay's set-up script, installed beside the bridge for the same
+# reasons. It also refuses root, and it does nothing until setup.ps1 calls it
+# for a Windows account's browsers, so everywhere else it is one unused file.
+RELAY="install-browser-relay.sh"
 MANIFEST="$DEST/install-manifest.json"
 
 # --- install manifest ---------------------------------------------------------
@@ -317,7 +321,7 @@ fetch_retry() {
     return 1
 }
 
-for f in "$BRIDGE" "$REMOTE" "$FETCH" "$FETCH_OLD" "$GIT" "$PUT" "$LAUNCH" "$ANCHOR"; do
+for f in "$BRIDGE" "$REMOTE" "$FETCH" "$FETCH_OLD" "$GIT" "$PUT" "$LAUNCH" "$ANCHOR" "$RELAY"; do
     fetch_retry "$f" "$tmp/$f" || {
         echo "ERROR: could not fetch $BASE/$f - nothing was installed." >&2
         echo "  If this ran as part of enrolment, the IPA join may have SUCCEEDED while" >&2
@@ -333,7 +337,7 @@ done
 # created may be recorded as removable in the manifest.
 DEST_EXISTED=0; [ -d "$DEST" ] && DEST_EXISTED=1
 $SUDO mkdir -p "$DEST"
-for f in "$BRIDGE" "$REMOTE" "$FETCH" "$FETCH_OLD" "$GIT" "$PUT" "$LAUNCH" "$ANCHOR"; do
+for f in "$BRIDGE" "$REMOTE" "$FETCH" "$FETCH_OLD" "$GIT" "$PUT" "$LAUNCH" "$ANCHOR" "$RELAY"; do
     $SUDO install -m 0755 "$tmp/$f" "$DEST/$f"
 done
 
@@ -393,7 +397,7 @@ fi
 # path below is script-literal, which is what makes building the JSON by
 # concatenation safe. Non-fatal on failure, but loud: an install without a
 # manifest still works today and cannot be cleanly uninstalled tomorrow.
-FRAG_CREATED="\"$DEST/$BRIDGE\", \"$DEST/$REMOTE\", \"$DEST/$FETCH\", \"$DEST/$FETCH_OLD\", \"$DEST/$GIT\", \"$DEST/$PUT\", \"$DEST/$LAUNCH\", \"$DEST/$ANCHOR\""
+FRAG_CREATED="\"$DEST/$BRIDGE\", \"$DEST/$REMOTE\", \"$DEST/$FETCH\", \"$DEST/$FETCH_OLD\", \"$DEST/$GIT\", \"$DEST/$PUT\", \"$DEST/$LAUNCH\", \"$DEST/$ANCHOR\", \"$DEST/$RELAY\""
 [ "$FETCH_LINKED" = 1 ] && FRAG_CREATED="$FRAG_CREATED, \"$FETCH_LINK\""
 [ "$FETCH_OLD_LINKED" = 1 ] && FRAG_CREATED="$FRAG_CREATED, \"$FETCH_OLD_LINK\""
 [ "$GIT_LINKED" = 1 ] && FRAG_CREATED="$FRAG_CREATED, \"$GIT_LINK\""

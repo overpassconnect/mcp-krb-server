@@ -59,6 +59,7 @@ accept, or apply the named compensating control). Severity reflects a
   - [[CB1] Channel binding unenforceable behind TLS-terminating nginx](#cb1-channel-binding-unenforceable-behind-tls-terminating-nginx)
   - [[NG1] nginx hardening](#ng1-nginx-hardening)
   - [[CL1] Clients: no token over plaintext, no credential delegation](#cl1-clients-no-token-over-plaintext-no-credential-delegation)
+  - [[BR1] The browser relay on a Windows workstation](#br1-the-browser-relay-on-a-windows-workstation)
 - [Threat model: a malicious or tampered client](#threat-model-a-malicious-or-tampered-client)
   - [[D1] On-behalf-of forwarding to a downstream service](#d1-on-behalf-of-forwarding-to-a-downstream-service)
 - [LOW / operational (DEPLOYMENT)](#low--operational-deployment)
@@ -423,11 +424,14 @@ page only), create the state dir, and restart. The admin's browser must trust th
 host for Integrated Auth (as it must to reach the server at all). View at
 `https://mcp.example.internal/admin/authz`.
 
-On a workstation that is not joined to the realm, a browser has no ticket to
-answer the challenge with and will prompt in a loop no matter what is typed;
-run the browser where the credential is (client/README.md, "Reaching a
-Kerberos-only web page from Windows"), or drive `/admin/authz.json` with
-`curl --negotiate` and skip the browser entirely.
+On a workstation that is not joined to the realm, a browser left to itself has
+no ticket to answer the challenge with and will prompt in a loop no matter what
+is typed. The browser relay ([BR1]) signs the Windows browsers in, a browser
+that runs where the credential is does the same (client/README.md, "Reaching a
+Kerberos-only web page from Windows"), and `curl --negotiate` against
+`/admin/authz.json` skips the browser entirely. The relay passes the browser's
+own `Origin` and `Sec-Fetch-*` headers on as they are, so the defences listed
+above see what they would see from a browser that held the ticket itself.
 
 ### [U1] Files sent to tools
 Status: by design (server/uploads.py, tests/python/test_uploads.py). A tool that
@@ -569,6 +573,150 @@ shared host the port git is pointed at is loopback, and the forwarder behind
 it refuses any connection whose uid, read from the kernel's TCP table, is not
 its own, so the port carries the socket's `0600` across the one hop TCP adds.
 `test_krb_git.py` covers each refusal.
+
+### [BR1] The browser relay on a Windows workstation
+Status: by design, with the residuals named at the end
+(`client/bridge/mcp-krb-bridge.py --browser-listen`,
+`client/install-browser-relay.sh`, step 7 of `client/setup.ps1`). What has been
+run on a real workstation and what has not is under [Verified](#verified).
+
+A Windows workstation is not joined to the realm and its ticket lives in WSL
+([CL1]), so a Windows browser has nothing to answer a `Negotiate` challenge
+with. The relay gives the browsers of one Windows account the use of the ticket
+without moving it. It is a port on the PC's loopback, served from inside WSL by
+the account that holds the ticket, and those browsers use it as their proxy for
+`https://` addresses under the realm's domain. It ends the browser's TLS
+connection with a certificate of its own, adds a fresh `Negotiate` header to
+each request, and sends the request over https to the real host, whose
+certificate is checked against WSL's trust store.
+
+That is an interception of one account's realm traffic, on that account's PC,
+by a process of the same person, and it is asked for. Everything below is about
+keeping it to exactly that.
+
+**What crosses to Windows.** Pages. The ticket stays in WSL, and so does every
+token made from it: a token is put on the request inside WSL and leaves only
+towards the realm host it was made for. The relay takes the `Negotiate`
+challenge out of a host's answers, so the browser is never led to ask its user
+for a password the realm did not give them. Windows gets no ticket and no
+Kerberos configuration.
+
+**Who can reach the port, and what stops them.**
+
+| Who | What they could try | What happens |
+|---|---|---|
+| Another account on the PC, or a service | connect to the port; Windows' loopback is shared by every account | Each connection is asked for a TLS client certificate, and the relay serves the one certificate it was given at set-up. That certificate's key was made in the Windows key store of the browsers' account, cannot be exported, and never reaches WSL. A caller that shows none is told so on a page and nothing more; one that shows another fails the handshake. For a caller that has not shown it, the relay sends no request to a realm host and makes no token. |
+| The same caller | take every connection the relay serves, so that the browser gets none | The relay serves 256 connections at once. When all are taken and another arrives, it closes the one it has waited for longest among those that have not shown the certificate, once that one has had a quarter of a second for what it is waited for. A connection that has shown the certificate is never closed to make room. Connections that are opened and left alone therefore keep nobody out. New ones that arrive without end can slow the browser; see the residual below. |
+| The same caller | make the relay's memory grow with what it asks | What the relay remembers of hosts is held for the 256 used last: the certificates it made for them, and which of them it found untrusted. Of a request that comes without the certificate it keeps nothing. |
+| A page on another site, in the user's own browser | make the browser send a request to a realm host, for the relay to sign | The relay reads the label every current browser puts on a request (`Sec-Fetch-Site`), which a page can neither set nor remove. A request that another site caused gets a ticket only when it is the user following a link. A request that changes something gets one only when it comes from the site itself, from the user, or from a page on a realm host, and one that carries no label at all gets a ticket for a read only. That is the line a `SameSite=Lax` cookie draws, and a browser that holds the ticket itself draws no such line. |
+| A host outside the realm | be reached through the relay | The proxy rule sends realm https addresses to the relay and nothing else, and the relay refuses a tunnel to any other host. It is no open proxy. |
+| A realm host | get more than a signed-in request | It receives a token for its own service name. The bridge never delegates ([CL1]), and an `Authorization` header that a page set itself travels as it is, with no ticket beside it. |
+| A host whose certificate WSL does not trust | have the relay vouch for it | The relay does not answer for it. The tunnel is joined to the host unread, the browser meets the host's own certificate and warns as it would without a relay, and nothing can be added to such a tunnel, so it carries no ticket. |
+| Somebody who takes the port first, while WSL is down | stand in for the relay | They hold no key under a certificate the browser trusts, so the browser's handshake fails and nothing is read or altered. They learn which realm host names the browser asked for, and realm pages do not load until the relay has its port again. At set-up the installer refuses a port on which anything but the relay answers. |
+| Whoever reads the relay's signing key (`ca.key`, mode 0600, in the WSL home of the ticket's owner) | pose as a realm site | Only towards the one Windows account that trusts the relay, and only for names under the realm's domain. The same reader holds the ticket cache already, which is worth more. |
+
+**The certificates.** Three levels, all made with the `openssl` command inside
+WSL:
+
+- The top certificate is what Windows is told to trust, in the Trusted Root
+  store of one account (`Cert:\CurrentUser\Root`), never the machine's. Its key
+  signs the certificate below it once and is kept nowhere.
+- The signing certificate below it makes one certificate per realm host, when
+  the host is first asked for, valid for seven days. Its key stays in WSL. The
+  certificates it makes are held in the relay's memory, and no file of them is
+  kept.
+- Both authority certificates carry a critical name constraint that permits the
+  realm's domain and excludes every IPv4 and IPv6 address, an extended key
+  usage of server authentication alone, and a validity of two years. The limit
+  is written into both because every verifier honours it on the lower one and
+  some skip it on a certificate they were told to trust, which is also why the
+  trusted certificate signs no site itself.
+
+The realm's own CA is deliberately no part of this. A certificate under the
+realm CA that could answer for every realm host would be believed by every
+machine in the realm, and its key would sit on a workstation. The relay's own
+authority is believed by one account on one PC and cannot name anything outside
+the realm's domain.
+
+`setup.ps1` does not take those limits on the word of the script that made the
+certificate. Before Windows is asked to trust it, the installer reads the
+certificate and refuses it unless it is exactly that shape: the relay's name,
+self-issued, an authority with one level below it, a key that may sign
+certificates and nothing else, server authentication only, the name constraint
+for this domain byte for byte, two years at most, an elliptic-curve key on
+P-256 signed with SHA-256. The domain is written in the constraint alone: a
+certificate's name holds 64 characters, and a domain can be longer. The
+installer then prints the thumbprint, and Windows puts its own question to the
+person, which is their consent. Tests hold the bridge to the same bytes the
+installer demands, for a short domain and for the longest a DNS name can be.
+
+**The Windows half is per account, and fails closed.** Nothing is written for
+the machine. What has to hold is only read first (an elevated PowerShell that
+runs as the owner of the desktop, no proxy in Windows' own settings, a bridge
+in WSL), and a workstation that does not qualify is left exactly as it was.
+After that the order is fixed: the client certificate, the task that keeps WSL
+running, the relay, the trusted certificate, a check that the relay answers
+this account and refuses a caller without the certificate, and only then the
+browsers' policies. A failure anywhere after the first change takes the
+policies, the task and the relay's unit away again, so no browser stays pointed
+at a relay that was not checked. A browser that already has a proxy policy from
+somebody else is never touched.
+
+**Removal does not depend on a record.** Each piece carries the kit's own name:
+the mark at the head of the proxy rule, the subjects of the two certificates,
+the task's name. `uninstall.ps1` finds them by those, so a set-up that failed
+before it could write the install manifest leaves nothing behind that cannot be
+taken out, and a policy that is not the kit's is never removed. Inside WSL the
+signing key goes with the unit, so nothing that could still sign for a realm
+name outlives the relay.
+
+**Residual.**
+
+- *Programs of the same account.* Any program that runs as the browsers'
+  Windows account can use the client certificate's key, because Windows offers
+  a key to its owner's programs without asking, and can therefore use the relay
+  while a ticket is valid. This adds nothing to what such a program has without
+  a relay: it can start `wsl.exe` and use the ticket directly. The certificate
+  separates accounts and does not separate one account's programs. Its key is
+  held by Windows' software key store, not by a TPM.
+- *The relay sees the account's realm traffic in clear*, inside one process in
+  WSL that runs as the ticket's owner. It keeps none of it. It logs refusals
+  and failures; `--browser-log-requests` adds one line per request with the
+  method, the host and the path without its query, and the kit's unit does not
+  pass that flag.
+- *Whoever reaches the port can add lines to the log*, one for each refusal. A
+  caller that leaves during its handshake, or after it without a request, adds
+  none, because browsers do both in ordinary use, and connections closed to
+  make room are counted in one line a minute at most.
+- *A tunnel to an untrusted host is granted before a certificate can be asked
+  for*, since no TLS is ended on it. A caller without the certificate can in
+  that way obtain a plain TCP connection to a port of a realm host that shows
+  an untrusted certificate. On a PC that reaches the realm directly this is a
+  connection the caller could open itself. Where only WSL reaches the realm (a
+  VPN client inside WSL), it is one the caller did not have.
+- *Availability.* The relay stops when WSL does. A scheduled task keeps WSL
+  running while the person is logged on and brings it back within five minutes
+  of a `wsl --shutdown`; in between, realm pages fail with the browser's proxy
+  error and nothing else is affected.
+- *A flood slows the browser.* Until it has shown the certificate, the browser
+  is one unknown caller among others, and another account can keep new ones
+  coming. While all connections are taken, a new one waits up to two seconds
+  for a place and is then told that the port is full. Certificates are made one
+  at a time and for any name under the domain, whether or not a host has it: a
+  browser that needs a new one waits behind those asked for before it, and one
+  that asks for a host whose certificate is ready does not. A handshake that
+  takes longer than a quarter of a second can be closed to make room, and one
+  in which a person answers Firefox's question about the certificate takes
+  longer. A tunnel passed through unread never shows the certificate, so a
+  flood can close it a quarter of a second after its last byte. A flood large
+  enough can keep new connections waiting for as long as it lasts. Connections
+  that have shown the certificate are not closed for any of it.
+- *What the browsers show.* Each one reports that it is managed, and its proxy
+  setting is fixed by policy.
+- *Who is not served.* An account that cannot elevate itself, a run with no
+  desktop (MDM, SYSTEM), and a PC whose Windows already uses a proxy get no
+  relay. `-WslFirefox` is their way to a Kerberos page.
+- *Channel binding.* [CB1] applies to these requests as to every other.
 
 ---
 
@@ -999,6 +1147,41 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
   uid check; and the `krb-git` wrapper against a fake proxy, so what git was
   told can be read back (realm hosts mapped and routed, everything else left
   to git, the stored remote untouched). [CL1]
+- `test_browser_relay.py` - the browser relay (`--browser-listen`) [BR1],
+  request by request with the realm host faked, and then over real TLS on both
+  sides: a tunnel for a realm host only, the client certificate (served with
+  it, a page without it, a failed handshake with another), a fresh token per
+  request, a redirect passed on and never followed, the `Sec-Fetch-Site` rules
+  case by case, the `Negotiate` challenge kept from the browser, pass-through
+  without a ticket for a host with an untrusted certificate, websockets, who is
+  served when every connection is taken, what is kept for callers that have not
+  shown the certificate, what the log holds of a handshake, and
+  the certificates themselves (made by the real `openssl` command: the limit
+  to realm names, a domain of any length up to the longest a DNS name can be,
+  the signing key closed to other accounts, renewal). The parts that need
+  `openssl` are skipped where there is none, and the ones about a port with
+  every connection taken are skipped on Windows, where the relay never runs.
+- `test_install_browser_relay.py` - the real `client/install-browser-relay.sh`
+  and the real bridge against a throwaway home and a fake `systemctl`: values
+  checked before anything is written, the unit and the certificates a set-up
+  leaves, a relay that does not stay up reported as down, and what `--status`,
+  `--start`, `--stop` and `--uninstall` each do. Linux only.
+- `test_browser_relay_parity.py` - the four files that set the relay up agree:
+  every relay function `uninstall.ps1` carries is `setup.ps1`'s to the letter,
+  the names, printed lines and flags one side reads are the ones the other
+  writes, and a certificate the bridge really makes has, byte for byte, what
+  `setup.ps1` demands before it asks Windows to trust it. [BR1]
+- `tests/powershell/` holds the Windows half, as Pester 5 tests that run on
+  Windows PowerShell 5.1 in CI. `BrowserRelay.Tests.ps1` lifts the relay's
+  functions out of `setup.ps1` and runs them against throwaway registry keys
+  and certificate stores: the proxy rule, the check of the top certificate, the
+  policies of each browser and the ones left alone, and the question put to the
+  relay. `BrowserRelayInstall.Tests.ps1` runs the step itself with the machine
+  answered for: what has to hold before anything changes, the order of the
+  changes, what is taken away again after each kind of failure, and what the
+  run's last paragraph says after one.
+  `Uninstall.Tests.ps1` covers removal by name, with and without a manifest.
+  No test writes the real stores, the real policies or a scheduled task. [BR1]
 - `test_spnego_asgi.py` - the ASGI middleware (`server/spnego_asgi.py`) that puts
   the acceptor in front of the app: 401 + `WWW-Authenticate: Negotiate` on no
   credentials, NTLM and incomplete-context rejection, principal onto the scope.
@@ -1068,6 +1251,7 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
 | [U1] files sent to tools | `test_uploads`: owner-bound slots, declared type/size/hash, nothing kept on refusal, single use, expiry, quotas, Sec-Fetch-Site, mounted behind the middleware, nginx cap equal to the server's. `test_uploads_sdk`: open, PUT and take through the real server; 401 without a ticket, 404 for another principal. |
 | [D1] on-behalf-of forwarding | `test_delegation`: off by default, target allowlist, `MCP_DELEGATION_TARGETS` overlay parsing and its refusal to redirect an in-code row, and the finding-8 control (`ForwardedTgtIsRefused`, `NarrowEvidenceCheck`) with every unresolvable case failing closed. `test_tool_policy_invariant`: literal tool names at `forward_header`, `require()` first, no target row for a non-forwarding tool. `test_mcp_krb_bridge::NeverDelegates`: our own client stays on the narrow side. |
 | [CL1] no plaintext / no delegation | client tests: *http:// refused* (to a non-local host; loopback is deliberately allowed and the token never leaves the machine), *fresh token per call*, and `NeverDelegates`: *declared init flags exclude delegation* and *the context actually built requests none*. The second is not redundant: the first would miss a flag added at the call site rather than to `_INIT_FLAGS`. This row previously claimed a delegation test that did not exist; it was written when `-Forwardable` made the property load-bearing rather than incidental. |
+| [BR1] the browser relay | `test_browser_relay`: realm-only tunnels, the client certificate, a token per request, the `Sec-Fetch-Site` rules, pass-through without a ticket, the certificates' limits, a port with every connection taken, the cap on what is remembered of hosts. `test_browser_relay_parity`: the installer's check and the bridge's certificate agree byte for byte, and `uninstall.ps1` carries `setup.ps1`'s own functions. `tests/powershell`: the top certificate refused unless it has every limit, policies written last and removed on failure, removal by name. Real browsers, the trust dialog and the scheduled task are covered by no test; see [Verified](#verified). |
 | [SC1] client distribution | No test, because there is no control here to test. The client kit is unsigned by design; what protects it is HTTPS plus a CA pin, and both are properties of the transport and the operator's deployment rather than of code in this tree. [SC1] is an accepted risk, not a passing check: the finding carries the detail, rather than this row. |
 | [NG1] nginx hardening | No unit test: it is a config, verified on the host. `verify.sh` checks 6, 9, 10 and 12 cover the ACME exemption, the unauthenticated challenge, the authenticated round trip and the client files. The open item (missing security headers on the client-distribution block) is not caught by anything automated; see the finding. |
 | RFC 4559 §4 Negotiate challenge/header | `test_mcp_server`: *401 + WWW-Authenticate*; `test_mcp_krb_bridge`: *Authorization header is a `Negotiate ` token*. |
@@ -1094,6 +1278,15 @@ the *shape* of the gate, not that the gate denies at runtime - the runtime proof
 `test_authz` plus `test_mcp_server`. The two are complementary: one asserts that
 every tool is wired to the policy, the other that the policy decides correctly.
 
+The relay's tests stop where Windows itself begins. The Python tests drive the
+relay with Python's TLS client, which shows what the relay does and not what a
+browser does with it. The PowerShell tests run the installer's functions
+against throwaway stores and registry keys, and the step that ties them
+together with stand-ins for the machine, so the trust dialog, a browser reading
+its policy, a browser choosing the client certificate, and the registering of
+the scheduled task are exercised by no test. Those are results from a real
+workstation, and [Verified](#verified) says which of them exist.
+
 The delegation tests exercise `is_narrow_evidence()` against a fake that models both
 credential kinds, which proves the branching logic. It does not prove that MIT
 krb5 really sets `GSS_KRB5_GET_CRED_IMPERSONATOR` where [D1] says it does. That part
@@ -1119,3 +1312,40 @@ measured output rather than only the argument.
   pip-installed on the lab host - internal PyPI gap), real nginx front,
   an actual Claude Code session, and the privileged-tool allow path - all
   deployment-time. The SDK integration is proven hermetically.
+- The browser relay ([BR1]), on one Windows 11 workstation in a workgroup, with
+  the ticket in WSL. Step 7 of `setup.ps1` ran there as a whole, with the trust
+  dialog answered by a person, the scheduled task and the policies under
+  `HKCU`. Edge 159, Chrome 159, Brave 159 and Firefox 162, each with an empty
+  profile and no window, then opened realm pages signed in, so each accepted
+  the three-level chain with its name constraint. The first three showed the
+  client certificate through `AutoSelectCertificateForUrls`. Firefox's question
+  about it was met with Firefox's default settings and answered through its
+  remote control: it came once for each site, came again after Firefox had been
+  closed unless `Permanently` was chosen, and after a wrong answer the site
+  showed Firefox's error page and no new question. A Firefox told to choose
+  without asking took another personal certificate of the account at times, and
+  the relay refused those connections. From Windows, with Windows' own TLS, the
+  relay served a caller that showed the client certificate, told one without it
+  so, gave one with another certificate nothing, and opened no tunnel for a
+  name outside the domain.
+- The same browsers through that relay while a program on the PC held all 256
+  connections without the certificate, and again while it also opened about 200
+  new ones a second. Every page came back signed in. Edge, Chrome and Brave
+  sent 503 requests to realm hosts in those two runs and each was answered, the
+  slowest after 2.2 seconds, against 1.2 with nobody else at the port. Firefox's
+  question, answered after five seconds in the second run, came once and the
+  page opened.
+- The relay under callers without the certificate, on the same workstation, as
+  a process of its own with a made-up domain and no ticket. With all 256
+  connections taken and left alone, the holder of the certificate was served in
+  about 50 ms. With 300 callers at a time, each asking for a name nobody had
+  asked for before, it was served all 24 times it asked: after about one second
+  for a host it kept using, after about six for one whose certificate had been
+  let go of meanwhile. Of 800 made-up names, the second 400 added less than
+  half a MiB to its memory, and none left a file.
+- Not run on a real workstation: Vivaldi and Chromium, for which the policies
+  are written; a second PC; and a set-up that fetches the kit from `-BaseUrl`.
+  A policy key that a browser does not read leaves that browser as it was. No
+  browser has been shown a certificate of the relay's authority for a name
+  outside the domain (OpenSSL is seen to refuse one whenever that authority is
+  made), and no hostile page has been opened in one.

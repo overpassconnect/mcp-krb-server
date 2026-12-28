@@ -113,9 +113,11 @@ class TestEverythingInstalledCanBeRemoved(unittest.TestCase):
 
 
 class TestFirefoxProvisioning(unittest.TestCase):
-    """setup.ps1 installs a browser inside WSL, because on Windows there is no
-    other way to answer a Negotiate challenge: the machine holds no ticket
-    outside WSL, so a Windows browser prompts for a password forever.
+    """Firefox inside WSL is the older of the two ways a browser signs in on a
+    Windows workstation: it runs where the ticket is. The browser relay is what
+    setup.ps1 sets up now, and Firefox inside WSL is installed only when
+    -WslFirefox asks for it. While the step is there it stays as careful as it
+    was.
     """
 
     SETUP = (ROOT / "client" / "setup.ps1").read_text(encoding="utf-8")
@@ -143,8 +145,13 @@ class TestFirefoxProvisioning(unittest.TestCase):
         self.assertIn("rm -f /etc/apt/keyrings/packages.mozilla.org.asc", blk,
                       "a mismatched key must not be left on disk")
 
-    def test_it_can_be_skipped(self):
-        self.assertIn("$SkipFirefox", self.SETUP)
+    def test_it_is_installed_only_when_asked_for(self):
+        # One line decides it, -SkipFirefox overrules the request, and the
+        # bash side reads that decision and nothing else.
+        self.assertIn("$wantFirefox = [bool]$WslFirefox -and -not $SkipFirefox", self.SETUP)
+        self.assertIn("$skipFf = if ($wantFirefox) { '0' } else { '1' }", self.SETUP)
+        self.assertIn("[ '$skipFf' = '1' ] && { echo FF-SKIP; return 0; }", self.SETUP)
+        self.assertEqual(1, self.SETUP.count("$skipFf ="))
 
     def test_everything_it_creates_can_be_uninstalled(self):
         # The same parity rule as the rest of the kit: a path recorded in the
