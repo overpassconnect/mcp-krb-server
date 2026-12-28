@@ -1405,8 +1405,12 @@ _NO_CERTIFICATE = ('The Kerberos relay on this workstation serves the browsers o
                    'the one it was set up for. It asks each browser for that account\'s relay '
                    'certificate, and this browser showed none, so nothing was sent to %s.\n\n'
                    'If the browser asked which certificate to use, choose the one whose name '
-                   'starts with "mcp-krb browser relay client". If it did not ask, run the '
-                   'kit\'s installer again in this Windows account and restart the browser.')
+                   'starts with "mcp-krb browser relay client".\n\n'
+                   'Firefox also remembers Cancel. To be asked again, open its settings, '
+                   '"Manage certificates", "Authentication Decisions", delete the line for '
+                   'this site and load the page again.\n\n'
+                   'If the browser did not ask, run the kit\'s installer again in this Windows '
+                   'account and restart the browser.')
 
 
 # The relay's certificates, all made with the openssl command:

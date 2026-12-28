@@ -1170,6 +1170,9 @@ class TheConnect(Hermetic):
         page = browser.recv(65536)
         for said in (b"certificate", b"mcp-krb browser relay client", HOST.encode()):
             self.assertIn(said, page)
+        # After Cancel, Firefox shows none and does not ask again, and the
+        # installer cannot change that. So the page says first what can.
+        self.assertLess(page.index(b"Authentication Decisions"), page.index(b"installer"))
         t.join(5)
         self.assertEqual([None], done)
         self.assertEqual([], FakeHost.made[0].requests, "nothing of the request reached the host")
