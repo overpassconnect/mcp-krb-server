@@ -672,6 +672,19 @@ that lost half its entries. Two limits worth knowing: the invariant test in
 `require()` wiring, and delegation targets for site tools still come from
 `MCP_DELEGATION_TARGETS` like any other.
 
+A tool that is renamed says what it was called before:
+
+```python
+    register_tool_policy('search_tickets', {'support-staff'}, formerly='list_tickets')
+```
+
+The policy file can hold groups and a forwarding target that an admin set for
+`list_tickets`, and the server then applies them to `search_tickets`. Without
+`formerly` the renamed tool gets the groups in this call and may not forward. Keep
+it in the code: the file has the old name until somebody saves the policy in the
+editor. The entry of a tool that is gone is left out, and the others stay in force.
+The start-up event `authz_editor.enabled` names both kinds in `loadDetail`.
+
 ### Files a tool receives
 
 A tool call carries JSON, so a file inside one is base64: a third larger, held in

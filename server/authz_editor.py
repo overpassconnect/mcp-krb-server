@@ -88,9 +88,9 @@ def build_editor(audit):
     policy_file = os.environ.get('MCP_POLICY_FILE', '/var/lib/mcp-server/tool-groups.json')
     public_origin = os.environ.get('MCP_PUBLIC_ORIGIN', 'https://mcp.example.internal')
     known_tools = frozenset(authz._DEFAULT_TOOL_GROUPS)
-    ok, reason = authz.load_policy_file(policy_file, known_tools=known_tools)
+    ok, detail = authz.load_policy_file(policy_file, known_tools=known_tools)
     audit({'event': 'authz_editor.enabled', 'policyFile': policy_file, 'admins': sorted(admins),
-           'origin': public_origin, 'policyLoaded': ok, 'loadDetail': reason})
+           'origin': public_origin, 'policyLoaded': ok, 'loadDetail': detail})
     return AuthzEditorApp(policy_file, public_origin, admins, audit, known_tools)
 
 

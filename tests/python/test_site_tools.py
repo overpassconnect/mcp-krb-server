@@ -21,9 +21,12 @@ class RegisterToolPolicy(unittest.TestCase):
     def setUp(self):
         self._live = dict(authz.TOOL_GROUPS)
         self._default = dict(authz._DEFAULT_TOOL_GROUPS)
+        self._former = dict(authz._FORMER_NAMES)
 
     def tearDown(self):
         authz.TOOL_GROUPS = self._live
+        authz._FORMER_NAMES.clear()
+        authz._FORMER_NAMES.update(self._former)
         authz._DEFAULT_TOOL_GROUPS.clear()
         authz._DEFAULT_TOOL_GROUPS.update(self._default)
 
@@ -56,6 +59,19 @@ class RegisterToolPolicy(unittest.TestCase):
                              (None, {'g'}), ('ok', {''})):
             with self.assertRaises(ValueError):
                 authz.register_tool_policy(tool, groups)
+        for formerly in ('bad name', '', ('fine', None)):
+            with self.assertRaises(ValueError):
+                authz.register_tool_policy('ok', {'g'}, formerly=formerly)
+
+    def test_a_former_name_belongs_to_one_tool(self):
+        # The policy file's entry under that name can go to one tool only, whichever
+        # of the two registers first.
+        authz.register_tool_policy('new_name', {'g'}, formerly='old_name')
+        for tool, formerly in (('other', 'old_name'), ('other', 'new_name'), ('other', 'whoami'),
+                               ('old_name', ())):
+            with self.assertRaises(ValueError):
+                authz.register_tool_policy(tool, {'g'}, formerly=formerly)
+            self.assertNotIn(tool, authz.TOOL_GROUPS)
 
 
 class SiteToolsLoader(unittest.TestCase):

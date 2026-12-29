@@ -518,48 +518,10 @@ if [ ! -r "$CODEDIR/authz.py" ]; then
 elif ! command -v python3 >/dev/null 2>&1; then
     skip "python3 not available to read the policy from authz.py"
 else
-    GROUPS="$(MCP_POLICY_FILE="$POLICY_FILE" MCP_SITE_TOOLS_FILE="$(env_val MCP_SITE_TOOLS)" \
-              python3 - "$CODEDIR" 2>"$TMP/gerr" <<'PY'
-import json, os, re, sys
+    GROUPS="$(MCP_POLICY_FILE="$POLICY_FILE" python3 - "$CODEDIR" 2>"$TMP/gerr" <<'PY'
+import json, os, sys
 sys.path.insert(0, sys.argv[1])
 import authz
-
-names = set()
-def collect(mapping):
-    for value in mapping.values():
-        if value is authz.ANY_AUTHENTICATED:   # sentinel: no group backs it
-            continue
-        names.update(value)
-
-# authz.TOOL_GROUPS holds only the tools this repository ships. A deployment's
-# own tools live in MCP_SITE_TOOLS and register themselves at startup, so
-# importing authz alone sees four names while the overlay legitimately carries
-# every tool the server actually publishes. Validating the overlay against the
-# short list then rejected the site's real policy with 'unknown tool: <name>',
-# and the check reported the whole policy unreadable while the running server
-# was applying it perfectly. Read the registrations out of the site file so the
-# known set here matches the one the server builds.
-#
-# Scan the whole DIRECTORY, not only the file MCP_SITE_TOOLS names. The loader
-# takes exactly one file, so any deployment with more than a handful of tools
-# ends up with that file as a barrel importing siblings beside it, and most of
-# the registrations live in the siblings. Reading only the named file found 4 of
-# 16 on a real host and failed this check on tools the running server was
-# serving perfectly, which is the worst kind of red: it teaches people to ignore
-# the verifier.
-known = set(authz.TOOL_GROUPS)
-site = os.environ.get('MCP_SITE_TOOLS_FILE', '')
-if site and os.path.exists(site):
-    _dir = os.path.dirname(os.path.abspath(site))
-    for _name in sorted(os.listdir(_dir)):
-        if not _name.endswith('.py'):
-            continue
-        try:
-            with open(os.path.join(_dir, _name), 'r', encoding='utf-8') as fh:
-                known.update(re.findall(
-                    r"register_tool_policy\(\s*['\"]([A-Za-z0-9_]+)['\"]", fh.read()))
-        except OSError:
-            pass   # unreadable sibling; the overlay check below reports the effect
 
 # The EFFECTIVE policy, defaults with the overlay merged over the top, which is
 # what the server builds and therefore what actually decides access. Taking the
@@ -567,14 +529,27 @@ if site and os.path.exists(site):
 # overlay entry REPLACES the in-code default for that tool, so a placeholder
 # group named only by a shadowed default would be flagged as missing while
 # nothing ever consults it.
-effective = dict(authz.TOOL_GROUPS)
+#
+# The overlay is read with the server's own load_policy_file(), so a file the
+# server refuses fails loudly here too. Its tool names are taken as they come:
+# importing authz alone registers only the tools this repository ships, a
+# deployment's own register themselves at startup from MCP_SITE_TOOLS, and the
+# server leaves out an entry no tool answers to.
 overlay = os.environ.get('MCP_POLICY_FILE', '')
 if overlay and os.path.exists(overlay):
-    # A rejected overlay fails loudly here: the running server is refusing it
-    # too, and its groups would be missing from everything below.
-    with open(overlay, 'r', encoding='utf-8') as fh:
-        effective.update(authz.policy_from_json(json.load(fh), known_tools=known))
-collect(effective)
+    try:
+        with open(overlay, 'r', encoding='utf-8') as fh:
+            named = set(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        named = None   # not a policy at all; load_policy_file() says why
+    loaded, reason = authz.load_policy_file(overlay, known_tools=named)
+    if not loaded:
+        sys.exit('the server refuses %s: %s' % (overlay, reason))
+
+names = set()
+for groups in authz.TOOL_GROUPS.values():
+    if groups is not authz.ANY_AUTHENTICATED:   # sentinel: no group backs it
+        names.update(groups)
 for n in sorted(names):
     print(n)
 PY

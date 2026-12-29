@@ -404,7 +404,14 @@ spec + threat review; the design decisions below are load-bearing.
   rewrites `authz.py` (which would be RCE + a CODEOWNERS bypass). The reviewed
   in-code defaults remain the fail-safe floor: the overlay is merged *over* them,
   so a missing / corrupt / wiped file degrades to the reviewed defaults, never to
-  open. `PUT` requires `If-Match` (428 if absent, 412 on mismatch) so concurrent
+  open. A tool name is the one thing a file may get wrong, because a deploy can
+  rename or remove a tool after the file was saved: the entry of a renamed tool
+  follows it (`formerly` in `register_tool_policy()`), and the entry of a tool that
+  is gone is left out until the next save drops it. Neither can open anything: a call
+  to a name the code does not register is denied. The start-up event
+  `authz_editor.enabled` says whether the file was taken (`policyLoaded`) and which
+  entries moved or were left out (`loadDetail`). `PUT` accepts registered names only.
+  `PUT` requires `If-Match` (428 if absent, 412 on mismatch) so concurrent
   admins can't lose-update. Every change emits a `policy.change` `{before, after}`
   audit event.
 - Residuals (accepted, documented): (1) once enabled, the policy file is writable
@@ -1247,7 +1254,7 @@ suite runs anywhere with just `python3` (Windows, Linux, CI), no KDC.
 | [C6] bound work | `test_spnego_auth`: *oversize/garbage rejected*. |
 | [S1] session ≠ bearer | Closed structurally, not behaviourally: the server runs `stateless_http=True`, so no `Mcp-Session-Id` is ever issued or honoured server-side and there is no session-binding behaviour to test. What is tested: `test_mcp_server`: *authenticated initialize*, *tool call sees principal* (each request independently authenticated by the ASGI middleware, the tool reading the per-request principal off the scope), *no auth → 401*, *NTLM → 401*. Client side, `test_mcp_krb_bridge`: *session and protocol headers*, *close sends DELETE with session*, *close is a no-op without session* - the bridge forwards a session id opaquely and never treats it as a credential. |
 | [S2] per-tool IPA-group authz | `test_authz`: full allow/deny matrix (in-group allows, out-of-group denies, unknown tool denied, union, extra groups ignored, fail-closed lookup). `test_mcp_server`: deny and allow paths end-to-end through the SDK. `test_tool_policy_invariant`: every tool actually *reaches* that matrix (leading `require()` with its own name, policy entry present, no phantom entries). |
-| [S4-EDITOR] optional policy editor | `test_authz_editor`: disabled-by-default gate, policy-admin allowlist (separate from the editable policy), CSRF (Origin/Sec-Fetch/Content-Type), If-Match/ETag 412/428, schema-validation + fail-safe-to-last-good, merge-over-defaults, dispatcher lifespan passthrough. |
+| [S4-EDITOR] optional policy editor | `test_authz_editor`: disabled-by-default gate, policy-admin allowlist (separate from the editable policy), CSRF (Origin/Sec-Fetch/Content-Type), If-Match/ETag 412/428, schema-validation + fail-safe-to-last-good, merge-over-defaults, entries of renamed and removed tools at load, dispatcher lifespan passthrough. `test_verify_policy_groups`: `verify.sh` check 11 reads the file as the server does. |
 | [U1] files sent to tools | `test_uploads`: owner-bound slots, declared type/size/hash, nothing kept on refusal, single use, expiry, quotas, Sec-Fetch-Site, mounted behind the middleware, nginx cap equal to the server's. `test_uploads_sdk`: open, PUT and take through the real server; 401 without a ticket, 404 for another principal. |
 | [D1] on-behalf-of forwarding | `test_delegation`: off by default, target allowlist, `MCP_DELEGATION_TARGETS` overlay parsing and its refusal to redirect an in-code row, and the finding-8 control (`ForwardedTgtIsRefused`, `NarrowEvidenceCheck`) with every unresolvable case failing closed. `test_tool_policy_invariant`: literal tool names at `forward_header`, `require()` first, no target row for a non-forwarding tool. `test_mcp_krb_bridge::NeverDelegates`: our own client stays on the narrow side. |
 | [CL1] no plaintext / no delegation | client tests: *http:// refused* (to a non-local host; loopback is deliberately allowed and the token never leaves the machine), *fresh token per call*, and `NeverDelegates`: *declared init flags exclude delegation* and *the context actually built requests none*. The second is not redundant: the first would miss a flag added at the call site rather than to `_INIT_FLAGS`. This row previously claimed a delegation test that did not exist; it was written when `-Forwardable` made the property load-bearing rather than incidental. |

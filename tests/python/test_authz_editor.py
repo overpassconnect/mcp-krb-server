@@ -100,6 +100,25 @@ class BuildEditorGate(unittest.TestCase):
         self.assertIsNotNone(ed)
         self.assertEqual(ed.admins, frozenset({ALICE, BOB}))
 
+    def test_the_start_up_event_says_what_became_of_the_policy_file(self):
+        # A deploy reads this event: from outside, a server that refused its policy
+        # file looks as healthy as one that took it.
+        os.environ['MCP_AUTHZ_EDITOR'] = '1'
+        os.environ['MCP_POLICY_ADMINS'] = ALICE
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.environ['MCP_POLICY_FILE'] = os.path.join(tmp, 'p.json')
+        for text, loaded, detail in (
+                ('{"list_projects": {"groups": ["g"]}}', True, None),
+                ('{"gone": {"groups": ["g"]}}', True, 'left out, no such tool: gone'),
+                ('{"list_projects": {"groups": []}}', False, 'invalid:groups must be "*" or a non-empty array: list_projects')):
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            events = []
+            authz_editor.build_editor(events.append)
+            self.assertEqual([('authz_editor.enabled', loaded, detail)],
+                             [(e['event'], e['policyLoaded'], e['loadDetail']) for e in events])
+
 
 class EditorApp(unittest.TestCase):
     def setUp(self):
@@ -370,6 +389,76 @@ class PolicyPersistence(unittest.TestCase):
         e0 = authz.policy_etag()
         authz.write_policy(self.path, {'list_projects': {'groups': ['mcp-users', 'x-team']}}, known_tools=KNOWN)
         self.assertNotEqual(e0, authz.policy_etag())
+
+
+class PolicyFileAfterADeploy(unittest.TestCase):
+    """The file names the tools of the code it was saved under. A deploy since may have
+    renamed one or removed it, and that must cost no other tool its policy."""
+
+    CI = 'HTTP@ci.example.internal'
+
+    def setUp(self):
+        self._live = authz.TOOL_GROUPS, authz.TOOL_TARGETS
+        self._registered = [(m, dict(m)) for m in (authz._DEFAULT_TOOL_GROUPS, authz._FORMER_NAMES)]
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, 'p.json')
+
+    def tearDown(self):
+        authz.TOOL_GROUPS, authz.TOOL_TARGETS = self._live
+        for mapping, was in self._registered:
+            mapping.clear()
+            mapping.update(was)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _load(self, doc):
+        with open(self.path, 'w', encoding='utf-8') as f:
+            json.dump(doc, f)
+        return authz.load_policy_file(self.path)
+
+    def test_a_tool_that_is_gone_costs_the_others_nothing(self):
+        self.assertEqual((True, 'left out, no such tool: gone'), self._load({
+            'gone': {'groups': authz.ANY_TOKEN, 'forwards_to': self.CI},
+            'trigger_build': {'groups': ['builders'], 'forwards_to': self.CI}}))
+        self.assertEqual(authz.TOOL_GROUPS['trigger_build'], {'builders'})
+        self.assertEqual(authz.TOOL_TARGETS, {'trigger_build': {self.CI}})
+        self.assertEqual(authz.authorize_tool(ALICE, 'gone'), (False, 'no-policy'))
+
+    def test_a_renamed_tool_keeps_its_groups_and_its_target(self):
+        authz.register_tool_policy('new_name', {'staff'}, formerly='old_name')
+        self.assertEqual((True, 'old_name is now new_name'), self._load({
+            'old_name': {'groups': ['narrow'], 'forwards_to': self.CI}}))
+        self.assertEqual(authz.TOOL_GROUPS['new_name'], {'narrow'})
+        self.assertEqual(authz.TOOL_TARGETS, {'new_name': {self.CI}})
+        self.assertEqual(authz.authorize_tool(ALICE, 'old_name'), (False, 'no-policy'))
+        # A save writes the new name, so the old one is out of the file from then on.
+        authz.write_policy(self.path, authz.policy_to_json())
+        self.assertEqual((True, None), authz.load_policy_file(self.path))
+        self.assertEqual(authz.TOOL_TARGETS, {'new_name': {self.CI}})
+
+    def test_a_tool_renamed_twice_since_the_last_save(self):
+        authz.register_tool_policy('third', {'staff'}, formerly=('first', 'second'))
+        self.assertEqual((True, 'first is now third'), self._load({'first': {'groups': ['narrow']}}))
+        self.assertEqual(authz.TOOL_GROUPS['third'], {'narrow'})
+
+    def test_an_entry_under_the_new_name_wins(self):
+        authz.register_tool_policy('new_name', {'staff'}, formerly='old_name')
+        self.assertEqual((True, 'left out, no such tool: old_name'), self._load({
+            'old_name': {'groups': ['wide'], 'forwards_to': self.CI}, 'new_name': {'groups': ['narrow']}}))
+        self.assertEqual(authz.TOOL_GROUPS['new_name'], {'narrow'})
+        self.assertEqual(authz.TOOL_TARGETS, {})
+
+    def test_only_a_name_is_forgiven(self):
+        before = authz.policy_to_json()
+        gone = {'gone': {'groups': ['g']}}
+        for doc in ({**gone, 'list_projects': {'groups': ['bad!name']}},
+                    {**gone, 'list_projects': {'groups': ['g'], 'forwards_to': 'ci.example.internal'}},
+                    {**gone, 'list_projects': ['mcp-users']},
+                    {'a name no tool can have': {'groups': ['g']}},
+                    []):
+            loaded, reason = self._load(doc)
+            self.assertFalse(loaded, doc)
+            self.assertTrue(reason.startswith('invalid:'), reason)
+            self.assertEqual(authz.policy_to_json(), before)
 
 
 class PageTemplate(unittest.TestCase):
