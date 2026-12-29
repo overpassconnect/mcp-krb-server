@@ -129,10 +129,15 @@ _MAX_POLICY_BYTES = 256 * 1024
 TOOL_TARGETS = {}
 _DEFAULT_TOOL_TARGETS = {}   # in-code defaults; this repo ships none
 
+# A tool's earlier name -> the name it has now, from register_tool_policy(formerly=).
+# Only load_policy_file() reads it: a call under the earlier name has no policy and is
+# denied like any other unknown name.
+_FORMER_NAMES = {}
+
 _policy_lock = threading.Lock()   # serialises validate + persist + rebind
 
 
-def register_tool_policy(tool, groups):
+def register_tool_policy(tool, groups, formerly=()):
     """Add a policy entry for a tool defined outside this file.
 
     A site extension (MCP_SITE_TOOLS, see mcp_server.py) adds tools that are not
@@ -149,9 +154,16 @@ def register_tool_policy(tool, groups):
     explicit group set, chosen by whoever wrote the site file, and everything
     else in this module (deny by default, the realm gate, the SSSD lookup)
     applies unchanged. The CODEOWNERS gate on this file covers the mechanism; a
-    deployment's own tool list is that deployment's to review."""
-    if not isinstance(tool, str) or not _TOOL_RE.match(tool):
-        raise ValueError('invalid tool name: %r' % (tool,))
+    deployment's own tool list is that deployment's to review.
+
+    formerly is the name the tool had before it was renamed, or several of them. The
+    policy file can still hold its groups and its forwarding target under that name,
+    and load_policy_file() then gives them to this one. That hands the tool nothing
+    new: whoever renames a tool could as well have changed what the old name does."""
+    former = (formerly,) if isinstance(formerly, str) else tuple(formerly)
+    for name in (tool,) + former:
+        if not isinstance(name, str) or not _TOOL_RE.match(name):
+            raise ValueError('invalid tool name: %r' % (name,))
     if groups is not ANY_AUTHENTICATED:
         if not groups or not all(isinstance(g, str) and _GROUP_RE.match(g) for g in groups):
             raise ValueError(
@@ -163,9 +175,15 @@ def register_tool_policy(tool, groups):
     with _policy_lock:
         if len(_DEFAULT_TOOL_GROUPS) >= _MAX_TOOLS and tool not in _DEFAULT_TOOL_GROUPS:
             raise ValueError('too many tools')
+        # One name, one tool: with two, nothing could tell whose the file's entry is.
+        for name in former:
+            if name in _DEFAULT_TOOL_GROUPS or _FORMER_NAMES.get(name, tool) != tool:
+                raise ValueError('%r is not free to be the former name of %r' % (name, tool))
+        if _FORMER_NAMES.get(tool, tool) != tool:
+            raise ValueError('%r is the former name of %r' % (tool, _FORMER_NAMES[tool]))
+        _FORMER_NAMES.update(dict.fromkeys(former, tool))
         _DEFAULT_TOOL_GROUPS[tool] = groups
         TOOL_GROUPS[tool] = groups
-
 
 
 def policy_to_json(mapping=None, targets=None):
@@ -299,10 +317,39 @@ def reset_policy():
         _apply({})
 
 
+def _under_current_names(doc, known):
+    """The policy file's document with each entry under the name its tool has now, and
+    a line about the entries that moved or were left out (None when there are none).
+
+    The file outlives the code it was written for: a deploy can rename a tool or drop
+    it. The entry of a renamed tool goes to the new name (register_tool_policy's
+    formerly). The entry of a tool that is gone is left out, which grants nothing,
+    because no call to that name is ever allowed. Refusing the whole file over it
+    would cost every other tool what an admin set, its groups and its forwarding
+    target alike.
+
+    Only load_policy_file() is this forgiving, and only about names. A save still has
+    to name registered tools."""
+    current = {name: entry for name, entry in doc.items()
+               if name in known or not _TOOL_RE.match(name)}   # the latter is refused below
+    moved, gone = [], []
+    for name in sorted(set(doc) - set(current)):
+        now = _FORMER_NAMES.get(name)
+        if now in known and now not in current:
+            current[now] = doc[name]
+            moved.append('%s is now %s' % (name, now))
+        else:
+            gone.append(name)
+    if gone:
+        moved.append('left out, no such tool: ' + ', '.join(gone))
+    return current, '; '.join(moved) or None
+
+
 def load_policy_file(path, known_tools=None):
     """Load + validate the on-disk overlay and apply it. Fails closed: on any
     read/parse/validation error keep the current policy and return (False,
-    reason); never fall back to open. A missing file is success (pure defaults)."""
+    reason); never fall back to open. A missing file is success (pure defaults).
+    On success the second value is None, or what _under_current_names() has to say."""
     try:
         with open(path, 'r', encoding='utf-8') as f:
             raw = f.read(_MAX_POLICY_BYTES + 1)
@@ -314,15 +361,19 @@ def load_policy_file(path, known_tools=None):
         return False, 'read-error'
     if len(raw) > _MAX_POLICY_BYTES:
         return False, 'too-large'
+    known = set(_DEFAULT_TOOL_GROUPS) if known_tools is None else set(known_tools)
+    detail = None
     try:
         doc = json.loads(raw)
-        overlay = policy_from_json(doc, known_tools=known_tools)
-        targets = targets_from_json(doc, known_tools=known_tools)
+        if isinstance(doc, dict):
+            doc, detail = _under_current_names(doc, known)
+        overlay = policy_from_json(doc, known_tools=known)
+        targets = targets_from_json(doc, known_tools=known)
     except (ValueError, RecursionError) as e:
         return False, 'invalid:' + str(e)
     with _policy_lock:
         _apply(overlay, targets)
-    return True, None
+    return True, detail
 
 
 def write_policy(path, obj, known_tools=None):
